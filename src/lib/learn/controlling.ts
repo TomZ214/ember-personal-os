@@ -10,6 +10,8 @@
  * Content is German on purpose: it is the vocabulary of the exam.
  */
 
+import type { QuizQuestion } from "./topics";
+
 export type Rand = () => number;
 
 /** mulberry32: the same seed always gives the same exercise */
@@ -495,14 +497,6 @@ export const SORT_CARDS: SortCard[] = [
 ];
 
 /* ---- Quiz ------------------------------------------------------------------ */
-
-export interface QuizQuestion {
-  id: string;
-  prompt: string;
-  /** the first option is the right one; the page shuffles them */
-  options: [string, string, string, string];
-  explain: string;
-}
 
 export const QUIZ: QuizQuestion[] = [
   {

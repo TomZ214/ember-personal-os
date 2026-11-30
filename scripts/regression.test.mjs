@@ -1183,3 +1183,68 @@ test("learn: the slide's bank adds up, answers read German input, and both round
   assert.ok(i18n.slice(deStart).includes('"nav.learn":'), "missing German nav.learn");
   assert.match(readFileSync(path.join(root, "src/components/shell/nav.ts"), "utf8"), /href: "\/lernen"/);
 });
+
+test("learn topics: AI answers and stored data are cleaned, hard cards come first, and topics sync", () => {
+  let n = 0;
+  const id = () => `id-${++n}`;
+  const T = sourceLoader()("src/lib/learn/topics.ts");
+  // the AI sends correct + wrong; a question needs four different answers
+  const quiz = T.cleanQuiz([
+    { prompt: "Was ist 2 + 2?", correct: "4", wrong: ["3", "5", "22"], explain: "Rechnen." },
+    { prompt: "Doppelte Antworten", correct: "A", wrong: ["A", "B", "C"] },
+    { prompt: "Zu wenig falsche", correct: "A", wrong: ["B"] },
+    { prompt: "was ist 2 + 2?", correct: "4", wrong: ["1", "2", "3"] },
+    "kaputt",
+  ], id);
+  assert.equal(quiz.length, 1);
+  assert.deepEqual([...quiz[0].options], ["4", "3", "5", "22"]);
+  assert.equal(quiz[0].id, "id-1");
+  // cards: two sides, no repeats, also not of cards that exist already
+  const cards = T.cleanCards([{ front: "A", back: "a" }, { front: " ", back: "x" }, { front: "B", back: "b" }, { front: "a", back: "again" }], id, [{ id: "k", front: "b", back: "old" }]);
+  assert.deepEqual([...cards.map((c) => c.front)], ["A"]);
+  // a stored topic from anywhere: junk in, a usable topic out
+  const topic = T.cleanTopic({
+    id: "t1", title: "  Kreditgeschäft ", examDate: "2026-12-01", summary: "## Kredit",
+    cards: [{ id: "c1", front: "Was ist ein Kredit?", back: "Geld auf Zeit" }, { id: "c2", front: "Zins", back: "Preis fürs Geld" }],
+    quiz: [{ id: "q1", prompt: "Frage", options: ["a", "b", "c", "d"], explain: "" }],
+    progress: { c1: { ok: 3, miss: 0, seen: "x" }, gone: { ok: 1, miss: 1 }, c2: { ok: -4, miss: "viel" } },
+  }, id);
+  assert.equal(topic.title, "Kreditgeschäft");
+  assert.deepEqual(Object.keys(topic.progress).sort(), ["c1", "c2"]);
+  assert.deepEqual({ ...topic.progress.c2 }, { ok: 0, miss: 0, seen: "" });
+  assert.equal(T.cleanTopic({ id: "x", title: "" }, id), null);
+  assert.equal(T.cleanTopics([topic, topic, null, { title: "ohne id" }], id).length, 1);
+  assert.equal(T.cleanTopics("kaputt", id).length, 0);
+  // missed cards first, then new ones, then the ones that sit
+  const order = T.orderCards(
+    [{ id: "sits", front: "1", back: "1" }, { id: "new", front: "2", back: "2" }, { id: "missed", front: "3", back: "3" }],
+    { sits: { ok: 4, miss: 0, seen: "" }, missed: { ok: 1, miss: 2, seen: "" } },
+  );
+  assert.deepEqual([...order.map((c) => c.id)], ["missed", "new", "sits"]);
+  assert.equal(T.knownShare(topic), 0.5);
+  assert.equal(T.examLabel("2026-12-01", "2026-11-30"), "Arbeit morgen");
+  assert.equal(T.examLabel("2026-12-01", "2026-12-01"), "Arbeit heute");
+  assert.equal(T.examLabel("2026-12-05", "2026-11-30"), "Arbeit in 5 Tagen");
+  assert.equal(T.examLabel("2026-11-01", "2026-11-30"), null);
+
+  // the store keeps the slice, answers count, and a cloud snapshot is cleaned on the way in
+  const { useEmber } = sourceLoader({}, { window: {} })("src/lib/store.ts");
+  const s = () => useEmber.getState();
+  assert.deepEqual([...s().learn], []);
+  s().addLearnTopic(topic);
+  s().markLearnCard("t1", "c2", true);
+  s().markLearnCard("t1", "c2", false);
+  assert.equal(s().learn[0].progress.c2.ok, 1);
+  assert.equal(s().learn[0].progress.c2.miss, 1);
+  s().updateLearnTopic("t1", { title: "Kredit" });
+  assert.equal(s().learn[0].title, "Kredit");
+  s().applyCloudState({ learn: [{ id: "t2", title: "Vom Handy", cards: [{ front: "F", back: "B" }] }, { title: "kaputt" }] });
+  assert.equal(s().learn.length, 1);
+  assert.equal(s().learn[0].cards[0].front, "F");
+  assert.ok(s().learn[0].cards[0].id, "cards without an id get one");
+  s().deleteLearnTopic("t2");
+  assert.equal(s().learn.length, 0);
+  // and the topics travel with the other synced slices
+  const cloud = readFileSync(path.join(root, "src/lib/cloud.ts"), "utf8");
+  assert.match(cloud, /learn: s\.learn/);
+});

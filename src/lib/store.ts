@@ -7,6 +7,7 @@ import { advanceEnd, nextOccurrence as ruleNext, ruleExhausted, ruleForTask } fr
 import { purgeSeedData } from "./migrations";
 import { cleanProfile, emptyNutrition, type FoodEntry, type Food, type Meal, type NutritionProfile, type NutritionState } from "./nutrition";
 import { actOnPet, COATS, habitRewardKey, newPet, rewardPet, taskRewardKey, withPetDefaults, type PetAction, type PetState } from "./pet";
+import { cleanTopics, type LearnTopic } from "./learn/topics";
 import type {
   Alarm, Briefing, EventItem, FileMeta, Folder, Goal, Habit, Mail, Note, Settings, Subscription, Task, Txn,
 } from "./types";
@@ -67,6 +68,8 @@ export interface CloudData {
   nutrition?: NutritionState;
   /** the cat: its values, name, coat and the treats it has earned */
   pet?: PetState;
+  /** Lernen: own topics with Spickzettel, Karteikarten, quiz and progress */
+  learn?: LearnTopic[];
   settings: Settings;
   /** yyyy-MM-dd → how many completed tasks were auto-purged that day, so the
    *  activity chart keeps its history after the tasks themselves are gone */
@@ -92,6 +95,7 @@ interface EmberState {
   alarms: Alarm[];
   nutrition: NutritionState;
   pet: PetState;
+  learn: LearnTopic[];
 
   briefing: Briefing | null;
   settings: Settings;
@@ -180,6 +184,13 @@ interface EmberState {
   /** someone looked in on the cat; returns when they last did before */
   seePet: () => number;
 
+  addLearnTopic: (t: LearnTopic) => void;
+  /** content edits; bumps updatedAt */
+  updateLearnTopic: (id: string, patch: Partial<Omit<LearnTopic, "id" | "createdAt">>) => void;
+  deleteLearnTopic: (id: string) => void;
+  /** one answer in the flashcard drill */
+  markLearnCard: (topicId: string, cardId: string, known: boolean) => void;
+
   setBriefing: (b: Briefing | null) => void;
 
   updateSettings: (patch: Partial<Settings>) => void;
@@ -207,6 +218,7 @@ export const useEmber = create<EmberState>()(
       alarms: [],
       nutrition: emptyNutrition(),
       pet: newPet(),
+      learn: [],
 
       briefing: null,
       completionLog: {},
@@ -239,6 +251,7 @@ export const useEmber = create<EmberState>()(
         // nutrition slice; fill in whatever it lacks instead of crashing on it
         if (data.nutrition) slices.nutrition = withNutritionDefaults(data.nutrition);
         if (data.pet) slices.pet = withPetDefaults(data.pet);
+        if (data.learn) slices.learn = cleanTopics(data.learn, uid);
         set(slices);
       },
 
@@ -539,6 +552,22 @@ export const useEmber = create<EmberState>()(
         return before;
       },
 
+      addLearnTopic: (t) => set((s) => ({ learn: [t, ...s.learn.filter((x) => x.id !== t.id)] })),
+      updateLearnTopic: (id, patch) =>
+        set((s) => ({
+          learn: s.learn.map((t) => (t.id === id ? { ...t, ...patch, updatedAt: new Date().toISOString() } : t)),
+        })),
+      deleteLearnTopic: (id) => set((s) => ({ learn: s.learn.filter((t) => t.id !== id) })),
+      markLearnCard: (topicId, cardId, known) =>
+        set((s) => ({
+          learn: s.learn.map((t) => {
+            if (t.id !== topicId) return t;
+            const p = t.progress[cardId] ?? { ok: 0, miss: 0, seen: "" };
+            const next = { ok: p.ok + (known ? 1 : 0), miss: p.miss + (known ? 0 : 1), seen: new Date().toISOString() };
+            return { ...t, progress: { ...t.progress, [cardId]: next } };
+          }),
+        })),
+
       setBriefing: (b) => set({ briefing: b }),
 
       updateSettings: (patch) => set((s) => ({ settings: { ...s.settings, ...patch } })),
@@ -582,7 +611,12 @@ export const useEmber = create<EmberState>()(
       // older shape; deep-fill that one slice
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<EmberState>;
-        return { ...current, ...p, nutrition: withNutritionDefaults(p.nutrition), pet: withPetDefaults(p.pet) };
+        return {
+          ...current, ...p,
+          nutrition: withNutritionDefaults(p.nutrition),
+          pet: withPetDefaults(p.pet),
+          learn: cleanTopics(p.learn, uid),
+        };
       },
       onRehydrateStorage: () => (state) => {
         state?.setHydrated();

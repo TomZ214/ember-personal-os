@@ -5,7 +5,8 @@ import { ArrowRight, Check, RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ProgressBar, ProgressRing } from "@/components/ui/misc";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
-import { QUIZ, seeded, shuffle, type QuizQuestion } from "@/lib/learn/controlling";
+import { seeded, shuffle } from "@/lib/learn/controlling";
+import type { QuizQuestion } from "@/lib/learn/topics";
 
 /** a question with its options in the order they are shown; option 0 of the question is the right one */
 interface Card {
@@ -19,12 +20,12 @@ const deal = (questions: readonly QuizQuestion[], seed: number): Card[] => {
 };
 
 /**
- * Multiple choice on everything the exam asks, one question at a time.
- * The first deal is fixed (the same on the server and in the browser), every
- * later one is fresh.
+ * Multiple choice, one question at a time, for any topic. The first deal is
+ * fixed (the same on the server and in the browser), every later one is
+ * fresh. Give it a new `key` when the questions change.
  */
-export function Quiz() {
-  const [deck, setDeck] = useState<Card[]>(() => deal(QUIZ, 2611));
+export function Quiz({ questions, seed = 2611 }: { questions: readonly QuizQuestion[]; seed?: number }) {
+  const [deck, setDeck] = useState<Card[]>(() => deal(questions, seed));
   const [index, setIndex] = useState(0);
   const [chosen, setChosen] = useState<number | null>(null);
   const [missed, setMissed] = useState<QuizQuestion[]>([]);
@@ -55,7 +56,7 @@ export function Quiz() {
         </p>
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {missed.length > 0 && <Button variant="primary" onClick={() => restart(missed)}>Falsche wiederholen ({missed.length})</Button>}
-          <Button onClick={() => restart(QUIZ)}><RotateCcw size={15} /> Alle Fragen neu</Button>
+          <Button onClick={() => restart(questions)}><RotateCcw size={15} /> Alle Fragen neu</Button>
         </div>
       </div>
     );
