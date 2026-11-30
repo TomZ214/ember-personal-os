@@ -1132,3 +1132,54 @@ test("store selectors never hand back a fresh array or object (that re-renders f
   }
   assert.deepEqual(offenders, []);
 });
+
+test("learn: the slide's bank adds up, answers read German input, and both roundings count", () => {
+  const L = sourceLoader({}, { Intl })("src/lib/learn/controlling.ts");
+  const b = L.SLIDE_BANK;
+  // Folie 8 and 9
+  const euro = Object.fromEntries(L.EURO_STEPS.map((s) => [s.id, L.euroValue(s, b)]));
+  assert.deepEqual(euro, { zins: 480, provision: 76, verwaltung: 327, tbe: 229, handel: 19, sonstige: 8, bewertung: 43, be: 213 });
+  assert.equal(L.workedSum(L.EURO_STEPS[0].terms(b)), "1.146 + 27 + 3 − 696 = 480");
+  // Folie 10, and the 1,11 % reached through the rounded Spannen
+  const slide = { bzs: 2.51, prov: 0.4, handel: 0.1, sonst: 0.04, ertrag: 3.05, personal: 1.07, sach: 0.64, bedarf: 1.71, gewinn: 1.34, bewertung: 0.23, netto: 1.12 };
+  for (const s of L.PCT_STEPS) assert.ok(L.checkPct(slide[s.id], s, b), `${s.id} ${slide[s.id]}`);
+  const netto = L.PCT_STEPS.find((s) => s.id === "netto");
+  assert.ok(L.checkPct(1.11, netto, b), "1,34 − 0,23 counts too");
+  assert.ok(!L.checkPct(1.1, netto, b) && !L.checkPct(1.13, netto, b));
+  assert.equal(L.workedChain(L.PCT_STEPS.find((s) => s.id === "ertrag").chain(b)), "2,51 + 0,40 + 0,10 + 0,04 = 3,05 %");
+  // what people type
+  assert.equal(L.parseNumber("1.146", "eur"), 1146);
+  assert.equal(L.parseNumber("1146,0", "eur"), 1146);
+  assert.equal(L.parseNumber("−5", "eur"), -5);
+  assert.equal(L.parseNumber("2,51 %", "pct"), 2.51);
+  assert.equal(L.parseNumber("2.51", "pct"), 2.51);
+  assert.equal(L.parseNumber("abc", "eur"), null);
+  assert.equal(L.parseNumber("", "pct"), null);
+  // generated exercises: deterministic, whole numbers, a plausible result, nothing to round in the depreciation
+  for (let seed = 1; seed <= 300; seed++) {
+    const bank = L.makeBank(seed);
+    assert.deepEqual(bank, L.makeBank(seed));
+    for (const v of Object.values(bank)) assert.ok(Number.isInteger(v) && v >= 0);
+    const be = L.betriebsergebnis(bank);
+    assert.ok(L.spanne(be, bank) >= 0.3 && L.spanne(be, bank) <= 1.6);
+    for (const s of L.PCT_STEPS) assert.ok(L.checkPct(L.round2(L.spanne(s.amount(bank), bank)), s, bank), `${seed} ${s.id}`);
+    const a = L.makeAsset(seed);
+    assert.ok(a.replacement > a.cost && a.cost % a.taxYears === 0 && a.replacement % a.usefulYears === 0, JSON.stringify(a));
+    assert.notEqual(L.kalkulatorischeAfa(a), L.bilanzielleAfa(a));
+  }
+  // cards: a known bucket each, four different options per question
+  const buckets = new Set(L.BUCKETS.map((x) => x.id));
+  for (const c of L.SORT_CARDS) assert.ok(buckets.has(c.bucket), c.text);
+  const ids = new Set();
+  for (const q of L.QUIZ) {
+    assert.equal(new Set(q.options).size, 4, q.id);
+    assert.ok(!ids.has(q.id), q.id);
+    ids.add(q.id);
+  }
+  // in the navigation, in both languages
+  const i18n = readFileSync(path.join(root, "src/lib/i18n.ts"), "utf8");
+  const deStart = i18n.indexOf("const de: Dict");
+  assert.ok(i18n.slice(0, deStart).includes('"nav.learn":'), "missing English nav.learn");
+  assert.ok(i18n.slice(deStart).includes('"nav.learn":'), "missing German nav.learn");
+  assert.match(readFileSync(path.join(root, "src/components/shell/nav.ts"), "utf8"), /href: "\/lernen"/);
+});
