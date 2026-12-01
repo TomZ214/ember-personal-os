@@ -4,28 +4,32 @@ import { useState } from "react";
 import { ArrowRight, Check, RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ProgressBar } from "@/components/ui/misc";
-import { BUCKETS, SORT_CARDS, seeded, shuffle, type Bucket, type SortCard } from "@/lib/learn/controlling";
+import { useEmber } from "@/lib/store";
+import { seeded, shuffle } from "@/lib/learn/controlling";
+import type { SortBucket, SortItem } from "@/lib/learn/types";
 
 /**
  * Zuordnen: one posting at a time, tap where it belongs. The answer and the
  * reason show at once, because the reason is what sticks. At the end the
  * missed ones can be drilled on their own.
  */
-export function SortGame() {
-  const [deck, setDeck] = useState<SortCard[]>(SORT_CARDS);
+export function SortGame({ buckets, items }: { buckets: SortBucket[]; items: SortItem[] }) {
+  const note = useEmber((s) => s.noteLearnAnswer);
+  const [deck, setDeck] = useState<SortItem[]>(items);
   const [index, setIndex] = useState(0);
-  const [picked, setPicked] = useState<Bucket | null>(null);
-  const [missed, setMissed] = useState<SortCard[]>([]);
+  const [picked, setPicked] = useState<string | null>(null);
+  const [missed, setMissed] = useState<SortItem[]>([]);
   const [right, setRight] = useState(0);
 
   const card = deck[index];
-  const restart = (cards: SortCard[]) => {
+  const restart = (cards: SortItem[]) => {
     setDeck(shuffle(cards, seeded(Math.floor(Math.random() * 2 ** 31))));
     setIndex(0); setPicked(null); setMissed([]); setRight(0);
   };
-  const pick = (b: Bucket) => {
+  const pick = (b: string) => {
     if (picked || !card) return;
     setPicked(b);
+    note(b === card.bucket);
     if (b === card.bucket) setRight((n) => n + 1);
     else setMissed((m) => [...m, card]);
   };
@@ -40,13 +44,13 @@ export function SortGame() {
         </p>
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {missed.length > 0 && <Button variant="primary" onClick={() => restart(missed)}>Falsche üben ({missed.length})</Button>}
-          <Button onClick={() => restart(SORT_CARDS)}><RotateCcw size={15} /> Alle neu mischen</Button>
+          <Button onClick={() => restart(items)}><RotateCcw size={15} /> Alle neu mischen</Button>
         </div>
       </div>
     );
   }
 
-  const correct = BUCKETS.find((b) => b.id === card.bucket)!;
+  const correct = buckets.find((b) => b.id === card.bucket);
   return (
     <div className="panel p-5">
       <div className="flex items-center justify-between gap-3 text-[13px] text-muted">
@@ -55,12 +59,12 @@ export function SortGame() {
       </div>
       <div className="mt-2"><ProgressBar value={index / deck.length} /></div>
 
-      <div key={`${index}-${card.text}`} className="view-turn" style={{ "--turn-x": 1 } as React.CSSProperties}>
+      <div key={`${index}-${card.id}`} className="view-turn" style={{ "--turn-x": 1 } as React.CSSProperties}>
         <p className="mt-6 text-xs font-medium text-faint">Wohin gehört das?</p>
         <p className="mt-1.5 min-h-[3.5rem] text-xl font-semibold leading-snug tracking-tight sm:text-2xl">{card.text}</p>
 
         <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
-          {BUCKETS.map((b) => {
+          {buckets.map((b) => {
             const isRight = picked && b.id === card.bucket;
             const isWrong = picked === b.id && b.id !== card.bucket;
             return (
@@ -87,7 +91,7 @@ export function SortGame() {
           <div className="mt-4 flex flex-wrap items-end justify-between gap-3">
             <p className="min-w-0 flex-1 basis-64 text-[13px] leading-relaxed text-muted" aria-live="polite">
               <span className={`font-semibold ${picked === card.bucket ? "text-success" : "text-danger"}`}>
-                {picked === card.bucket ? "Richtig. " : `Gehört zu: ${correct.label}. `}
+                {picked === card.bucket ? "Richtig. " : `Gehört zu: ${correct?.label ?? card.bucket}. `}
               </span>
               {card.why}
             </p>
