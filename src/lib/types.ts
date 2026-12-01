@@ -263,10 +263,10 @@ export const WALLPAPERS: { id: WallpaperId; file?: string; thumb?: string; dark:
   //
   // `thumb` is a 480px copy for the settings tiles. Without it that page pulls
   // every full-size wallpaper at once just to draw five postage stamps.
-  { id: "earth", file: "/wallpapers/earth.jpg", thumb: "/wallpapers/earth.thumb.jpg", dark: false },
-  { id: "ridges", file: "/wallpapers/ridges.jpg", thumb: "/wallpapers/ridges.thumb.jpg", dark: true },
-  { id: "dune", file: "/wallpapers/dune.jpg", thumb: "/wallpapers/dune.thumb.jpg", dark: true },
-  { id: "waves", file: "/wallpapers/waves.jpg", thumb: "/wallpapers/waves.thumb.jpg", dark: false },
+  { id: "earth", file: "/wallpapers/earth.webp", thumb: "/wallpapers/earth.thumb.webp", dark: false },
+  { id: "ridges", file: "/wallpapers/ridges.webp", thumb: "/wallpapers/ridges.thumb.webp", dark: true },
+  { id: "dune", file: "/wallpapers/dune.webp", thumb: "/wallpapers/dune.thumb.webp", dark: true },
+  { id: "waves", file: "/wallpapers/waves.webp", thumb: "/wallpapers/waves.thumb.webp", dark: false },
 ];
 
 export interface Settings {

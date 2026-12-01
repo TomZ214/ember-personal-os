@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useMemo, useState } from "react";
+import { Suspense, memo, useCallback, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
 import { swap } from "@/lib/motion";
@@ -9,6 +9,7 @@ import {
   ChevronLeft, Eye, FolderPlus, NotebookPen, Pencil, Pin, Plus, Search, Trash2,
 } from "lucide-react";
 import { useEmber, useHydrated } from "@/lib/store";
+import type { Note } from "@/lib/types";
 import { useLang, useT } from "@/lib/i18n";
 import { dfLocale } from "@/lib/dates";
 import { renderMarkdown } from "@/lib/markdown";
@@ -47,13 +48,14 @@ function Notes() {
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
   }, [notes, folderId, query]);
 
-  if (!hydrated) return <div className="skeleton h-[70vh]" style={{ borderRadius: 18 }} />;
-
-  const openNote = (id: string) => {
+  // stable, so the memoised rows below keep their props
+  const openNote = useCallback((id: string) => {
     setActiveId(id);
     setMode("preview");
     setMobilePane("editor");
-  };
+  }, []);
+
+  if (!hydrated) return <div className="skeleton h-[70vh]" style={{ borderRadius: 18 }} />;
 
   const createNote = () => {
     const fid = folderId === "all" ? folders[0]?.id : folderId;
@@ -100,24 +102,7 @@ function Notes() {
             <EmptyState size="sm" icon={<NotebookPen size={20} />} title={t("notes.none")} hint={t("notes.noneHint")} />
           )}
           {filtered.map((n) => (
-            <button
-              key={n.id}
-              onClick={() => openNote(n.id)}
-              className={`block w-full px-4 py-3 text-left transition-colors ${
-                activeId === n.id ? "bg-white/[0.06]" : "hover:bg-white/[0.03]"
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                {n.pinned && <Pin size={12} className="shrink-0 rotate-45 text-accent" />}
-                <p className="truncate text-sm font-medium">{n.title || t("notes.untitled")}</p>
-              </div>
-              <p className="mt-1 truncate text-xs text-faint">
-                {n.body.replace(/[#*`>\-]/g, "").trim().slice(0, 80) || t("notes.emptyNote")}
-              </p>
-              <p className="mt-1 text-[11px] text-faint">
-                {formatDistanceToNow(parseISO(n.updatedAt), { addSuffix: true, locale: dfLocale(lang) })}
-              </p>
-            </button>
+            <NoteRow key={n.id} note={n} active={activeId === n.id} onOpen={openNote} t={t} lang={lang} />
           ))}
         </div>
       </div>
@@ -218,3 +203,35 @@ function FolderChip({ label, active, onClick }: { label: string; active: boolean
     </button>
   );
 }
+
+/**
+ * One row of the list, memoised: typing in a note changes only that note, so
+ * only its row renders again, not every row's preview and relative date.
+ */
+const NoteRow = memo(function NoteRow({ note, active, onOpen, t, lang }: {
+  note: Note;
+  active: boolean;
+  onOpen: (id: string) => void;
+  t: ReturnType<typeof useT>;
+  lang: ReturnType<typeof useLang>;
+}) {
+  return (
+    <button
+      onClick={() => onOpen(note.id)}
+      // three lines of text: 20 + 4 + 16 + 4 + 17px
+      className={`list-row block w-full px-4 py-3 text-left transition-colors [--row-size:61px] ${active ? "bg-white/[0.06]" : "hover:bg-white/[0.03]"}`}
+    >
+      <div className="flex items-center gap-2">
+        {note.pinned && <Pin size={12} className="shrink-0 rotate-45 text-accent" />}
+        <p className="truncate text-sm font-medium">{note.title || t("notes.untitled")}</p>
+      </div>
+      <p className="mt-1 truncate text-xs text-faint">
+        {/* only the start can show in one truncated line: no need to clean the whole body */}
+        {note.body.slice(0, 240).replace(/[#*`>\-]/g, "").trim().slice(0, 80) || t("notes.emptyNote")}
+      </p>
+      <p className="mt-1 text-[11px] text-faint">
+        {formatDistanceToNow(parseISO(note.updatedAt), { addSuffix: true, locale: dfLocale(lang) })}
+      </p>
+    </button>
+  );
+});

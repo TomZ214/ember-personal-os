@@ -83,12 +83,22 @@ interface Wave {
  * transform. The earlier version resized boxes every frame, which re-laid
  * out the row and made the frosted bar re-blur on every frame.
  */
-/** the window's width, kept current (the server assumes a laptop) */
+/**
+ * The window's width, kept current (the server assumes a laptop). It comes
+ * from a ResizeObserver on <html>, which reports after the browser has laid
+ * out anyway. Reading window.innerWidth instead forced a layout of the whole
+ * page in the middle of hydration.
+ */
+let viewportWidth = 0;
 const subscribeWidth = (cb: () => void) => {
-  window.addEventListener("resize", cb);
-  return () => window.removeEventListener("resize", cb);
+  const ro = new ResizeObserver(([entry]) => {
+    viewportWidth = entry.contentRect.width;
+    cb();
+  });
+  ro.observe(document.documentElement);
+  return () => ro.disconnect();
 };
-const useViewportWidth = () => useSyncExternalStore(subscribeWidth, () => window.innerWidth, () => 1280);
+const useViewportWidth = () => useSyncExternalStore(subscribeWidth, () => viewportWidth || 1280, () => 1280);
 
 export function Dock() {
   const touch = useTouchOnly();

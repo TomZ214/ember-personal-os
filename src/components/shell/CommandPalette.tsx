@@ -38,17 +38,15 @@ interface Result {
   alt?: { label: string; run: () => void };
 }
 
+/**
+ * ⌘K. This part is always there and only listens for the shortcut; the
+ * dialog below mounts when the palette opens. Everything searchable (tasks,
+ * notes, events, mail) is read inside the dialog, so while it is closed no
+ * keystroke in a note and no tick of a task re-renders the palette.
+ */
 export function CommandPalette() {
-  const router = useRouter();
   const open = useEmber((s) => s.paletteOpen);
   const setOpen = useEmber((s) => s.setPaletteOpen);
-  const { tasks, notes, events, mails, addEvent, addTask, updateTask } = useEmber();
-  const tr = useT();
-  const lang = useLang();
-  const [q, setQ] = useState("");
-  const [sel, setSel] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -61,22 +59,25 @@ export function CommandPalette() {
     return () => window.removeEventListener("keydown", onKey);
   }, [setOpen]);
 
-  // reset the query whenever the palette (re)opens — adjust state during render
-  const [prevOpen, setPrevOpen] = useState(open);
-  if (prevOpen !== open) {
-    setPrevOpen(open);
-    if (open) {
-      setQ("");
-      setSel(0);
-    }
-  }
+  // a fresh dialog per opening: the query and selection start empty
+  return <AnimatePresence>{open && <PaletteDialog key="palette-root" />}</AnimatePresence>;
+}
+
+function PaletteDialog() {
+  const router = useRouter();
+  const setOpen = useEmber((s) => s.setPaletteOpen);
+  const { tasks, notes, events, mails, addEvent, addTask, updateTask } = useEmber();
+  const tr = useT();
+  const lang = useLang();
+  const [q, setQ] = useState("");
+  const [sel, setSel] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (open) {
-      const t = setTimeout(() => inputRef.current?.focus(), 30);
-      return () => clearTimeout(t);
-    }
-  }, [open]);
+    const t = setTimeout(() => inputRef.current?.focus(), 30);
+    return () => clearTimeout(t);
+  }, []);
 
   const results = useMemo<Result[]>(() => {
     const query = q.trim().toLowerCase();
@@ -234,14 +235,9 @@ export function CommandPalette() {
   let lastGroup = "";
 
   return (
-    <AnimatePresence>
-      {open && (
-        // keyed motion child: AnimatePresence requires its direct children to
-        // be keyed to track presence and run exit animations reliably
-        <motion.div
-          key="palette-root"
-          className="fixed inset-0 z-(--z-palette) flex items-start justify-center px-4 pt-[14dvh]"
-        >
+        // the parent's AnimatePresence keeps this mounted until the scrim and
+        // panel below have finished their exit animations
+        <motion.div className="fixed inset-0 z-(--z-palette) flex items-start justify-center px-4 pt-[14dvh]">
           <motion.div
             {...scrim}
             onClick={() => setOpen(false)}
@@ -337,7 +333,5 @@ export function CommandPalette() {
             )}
           </motion.div>
         </motion.div>
-      )}
-    </AnimatePresence>
   );
 }

@@ -1557,6 +1557,19 @@ input[type="range"].ios:active::-moz-range-thumb {
   to { background-position: -200% 0; }
 }
 
+/* ---- long lists ----
+   A row the screen can't see skips style, layout and paint until it scrolls
+   close, so a list of hundreds costs about as much as the rows in view.
+   `auto` remembers each row's real height once it has been drawn, so the
+   scrollbar holds still; --row-size is the content height of a row that
+   never has been. Use it on rows whose content stays inside them (anything
+   sticking out gets clipped) and that have no `layout` animation (Framer
+   would measure the placeholder). */
+.list-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--row-size, 44px);
+}
+
 /* ---- motion safety ---- */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

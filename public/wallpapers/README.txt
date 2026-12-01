@@ -1,12 +1,15 @@
-Hier gehören die vier Hintergrundbilder rein.
+Hier gehören die vier Hintergrundbilder rein, als WebP (halb so groß wie JPG,
+gleiche Qualität).
 
-Die Dateinamen müssen exakt so heissen — sie stehen so in
-src/lib/types.ts unter WALLPAPERS:
+Die Dateinamen müssen exakt so heißen, sie stehen so in src/lib/types.ts unter
+WALLPAPERS:
 
-  earth.jpg    Erde aus dem Orbit (blau/weiss, hell)
-  ridges.jpg   dunkle abstrakte Bergrücken (fast schwarz)
-  dune.jpg     Düne bei Nacht (dunkelblau)
-  waves.jpg    bunter Farbverlauf (pink/orange/blau, hell)
+  earth.webp    Erde aus dem Orbit (blau/weiß, hell)
+  ridges.webp   dunkle abstrakte Bergrücken (fast schwarz)
+  dune.webp     Düne bei Nacht (dunkelblau)
+  waves.webp    bunter Farbverlauf (pink/orange/blau, hell)
 
-.jpg oder .png ist egal, solange die Endung in types.ts passt.
-Ein Bild das fehlt zeigt eine leere Kachel — die App bricht nicht.
+Dazu je eine 480 px breite Vorschau: <name>.thumb.webp (für die Kacheln in den
+Einstellungen).
+
+Ein Bild, das fehlt, zeigt eine leere Kachel. Die App bricht nicht.

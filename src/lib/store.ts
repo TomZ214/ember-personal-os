@@ -2,6 +2,7 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { createIdleStorage } from "./persistStorage";
 import { dayKey, todayKey } from "./dates";
 import { advanceEnd, nextOccurrence as ruleNext, ruleExhausted, ruleForTask } from "./recurrence";
 import { purgeSeedData } from "./migrations";
@@ -591,6 +592,8 @@ export const useEmber = create<EmberState>()(
     {
       name: "ember-os",
       version: 3,
+      // written when things are quiet and when the page hides, not on every set()
+      storage: createIdleStorage<EmberState>(),
       migrate: (persisted, version) => {
         // v2: demo data is gone for good — scrub anything the old seed created
         let s = version < 2 ? (purgeSeedData(persisted as EmberState) as EmberState) : (persisted as EmberState);

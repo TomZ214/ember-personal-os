@@ -1327,3 +1327,48 @@ test("learn store: answers move the plan and count for the day, a reset forgets 
   assert.equal(s().learn.goal, 20);
   assert.match(readFileSync(path.join(root, "src/lib/cloud.ts"), "utf8"), /learn: s\.learn/);
 });
+
+test("store storage: writes are batched, readable before they land, and flushed when the page hides", async () => {
+  const writes = [];
+  const disk = new Map();
+  const localStorage = {
+    getItem: (k) => (disk.has(k) ? disk.get(k) : null),
+    setItem: (k, v) => { writes.push(v); disk.set(k, v); },
+    removeItem: (k) => disk.delete(k),
+  };
+  const on = {};
+  const document = { visibilityState: "visible", addEventListener: (t, f) => { on[t] = f; } };
+  const window = { localStorage, addEventListener: (t, f) => { on[t] = f; } };
+  const { createIdleStorage } = sourceLoader({}, { window, document })("src/lib/persistStorage.ts");
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const s = createIdleStorage({ delay: 20, maxWait: 60 });
+  s.setItem("k", { state: { n: 1 }, version: 1 });
+  s.setItem("k", { state: { n: 2 }, version: 1 });
+  assert.equal(writes.length, 0, "nothing written on set");
+  assert.equal(s.getItem("k").state.n, 2, "reads see the pending state");
+  await wait(40);
+  assert.equal(writes.length, 1, "two sets, one write");
+  assert.equal(JSON.parse(writes[0]).state.n, 2);
+
+  // a steady stream of changes still reaches the disk every maxWait
+  for (let i = 0; i < 12; i++) {
+    s.setItem("k", { state: { n: 10 + i }, version: 1 });
+    await wait(10);
+  }
+  assert.ok(writes.length >= 2, "written during the stream, not only after it");
+
+  // hiding the page writes at once
+  s.setItem("k", { state: { n: 99 }, version: 1 });
+  document.visibilityState = "hidden";
+  on.visibilitychange();
+  assert.equal(JSON.parse(disk.get("k")).state.n, 99);
+  s.setItem("k", { state: { n: 100 }, version: 1 });
+  on.pagehide();
+  assert.equal(JSON.parse(disk.get("k")).state.n, 100);
+  assert.equal(s.getItem("nope"), null);
+
+  // no localStorage (server, locked-down browser): no storage, as with the default
+  const bare = sourceLoader({}, { window: {}, document })("src/lib/persistStorage.ts");
+  assert.equal(bare.createIdleStorage(), undefined);
+});
