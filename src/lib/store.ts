@@ -7,6 +7,8 @@ import { advanceEnd, nextOccurrence as ruleNext, ruleExhausted, ruleForTask } fr
 import { purgeSeedData } from "./migrations";
 import { cleanProfile, emptyNutrition, type FoodEntry, type Food, type Meal, type NutritionProfile, type NutritionState } from "./nutrition";
 import { actOnPet, COATS, habitRewardKey, newPet, rewardPet, taskRewardKey, withPetDefaults, type PetAction, type PetState } from "./pet";
+import { cleanProgress, emptyProgress, withActivity, withCardReview, withQuizAnswer, withTest, withoutPack } from "./learn/progress";
+import type { Grade, LearnProgress } from "./learn/types";
 import type {
   Alarm, Briefing, EventItem, FileMeta, Folder, Goal, Habit, Mail, Note, Settings, Subscription, Task, Txn,
 } from "./types";
@@ -67,6 +69,8 @@ export interface CloudData {
   nutrition?: NutritionState;
   /** the cat: its values, name, coat and the treats it has earned */
   pet?: PetState;
+  /** Lernen: card plans, quiz answers, activity, goal, exam dates, Probearbeiten */
+  learn?: LearnProgress;
   settings: Settings;
   /** yyyy-MM-dd → how many completed tasks were auto-purged that day, so the
    *  activity chart keeps its history after the tasks themselves are gone */
@@ -92,6 +96,7 @@ interface EmberState {
   alarms: Alarm[];
   nutrition: NutritionState;
   pet: PetState;
+  learn: LearnProgress;
 
   briefing: Briefing | null;
   settings: Settings;
@@ -180,6 +185,18 @@ interface EmberState {
   /** someone looked in on the cat; returns when they last did before */
   seePet: () => number;
 
+  /** one flashcard answer; `exam` is the pack's Arbeit, so the card comes back before it */
+  reviewLearnCard: (packId: string, cardId: string, grade: Grade, exam?: string) => void;
+  answerLearnQuiz: (packId: string, questionId: string, right: boolean) => void;
+  /** an answer in Zuordnen or Rechnen: counts towards the day */
+  noteLearnAnswer: (right: boolean) => void;
+  /** a finished Probearbeit */
+  finishLearnTest: (packId: string, answers: { id: string; right: boolean }[], grade: number) => void;
+  setLearnGoal: (goal: number) => void;
+  /** "" clears a date that came with the pack */
+  setLearnExam: (packId: string, day: string) => void;
+  resetLearnPack: (packId: string) => void;
+
   setBriefing: (b: Briefing | null) => void;
 
   updateSettings: (patch: Partial<Settings>) => void;
@@ -207,6 +224,7 @@ export const useEmber = create<EmberState>()(
       alarms: [],
       nutrition: emptyNutrition(),
       pet: newPet(),
+      learn: emptyProgress(),
 
       briefing: null,
       completionLog: {},
@@ -239,6 +257,7 @@ export const useEmber = create<EmberState>()(
         // nutrition slice; fill in whatever it lacks instead of crashing on it
         if (data.nutrition) slices.nutrition = withNutritionDefaults(data.nutrition);
         if (data.pet) slices.pet = withPetDefaults(data.pet);
+        if (data.learn) slices.learn = cleanProgress(data.learn);
         set(slices);
       },
 
@@ -539,6 +558,16 @@ export const useEmber = create<EmberState>()(
         return before;
       },
 
+      reviewLearnCard: (packId, cardId, grade, exam) =>
+        set((s) => ({ learn: withCardReview(s.learn, `${packId}:${cardId}`, grade, todayKey(), exam) })),
+      answerLearnQuiz: (packId, questionId, right) =>
+        set((s) => ({ learn: withQuizAnswer(s.learn, `${packId}:${questionId}`, right, todayKey()) })),
+      noteLearnAnswer: (right) => set((s) => ({ learn: withActivity(s.learn, right, todayKey()) })),
+      finishLearnTest: (packId, answers, grade) => set((s) => ({ learn: withTest(s.learn, packId, answers, grade, todayKey()) })),
+      setLearnGoal: (goal) => set((s) => ({ learn: { ...s.learn, goal: Math.min(300, Math.max(5, Math.round(goal))) } })),
+      setLearnExam: (packId, day) => set((s) => ({ learn: { ...s.learn, exams: { ...s.learn.exams, [packId]: day } } })),
+      resetLearnPack: (packId) => set((s) => ({ learn: withoutPack(s.learn, packId) })),
+
       setBriefing: (b) => set({ briefing: b }),
 
       updateSettings: (patch) => set((s) => ({ settings: { ...s.settings, ...patch } })),
@@ -582,7 +611,12 @@ export const useEmber = create<EmberState>()(
       // older shape; deep-fill that one slice
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<EmberState>;
-        return { ...current, ...p, nutrition: withNutritionDefaults(p.nutrition), pet: withPetDefaults(p.pet) };
+        return {
+          ...current, ...p,
+          nutrition: withNutritionDefaults(p.nutrition),
+          pet: withPetDefaults(p.pet),
+          learn: cleanProgress(p.learn),
+        };
       },
       onRehydrateStorage: () => (state) => {
         state?.setHydrated();

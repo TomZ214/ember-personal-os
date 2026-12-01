@@ -5,39 +5,44 @@ import { ArrowRight, Check, RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ProgressBar, ProgressRing } from "@/components/ui/misc";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
-import { QUIZ, seeded, shuffle, type QuizQuestion } from "@/lib/learn/controlling";
+import { useEmber } from "@/lib/store";
+import { seeded, shuffle } from "@/lib/learn/controlling";
+import type { QuizQuestion } from "@/lib/learn/types";
 
-/** a question with its options in the order they are shown; option 0 of the question is the right one */
-interface Card {
+/** a question with its options in the order shown; option 0 of the question is the right one */
+interface Dealt {
   q: QuizQuestion;
   order: number[];
 }
 
-const deal = (questions: readonly QuizQuestion[], seed: number): Card[] => {
+const deal = (questions: readonly QuizQuestion[], seed: number): Dealt[] => {
   const rand = seeded(seed);
   return shuffle(questions, rand).map((q) => ({ q, order: shuffle([0, 1, 2, 3], rand) }));
 };
 
 /**
- * Multiple choice on everything the exam asks, one question at a time.
+ * Multiple choice with the explanation right after each answer. Every answer
+ * is kept per question, so "Fehler üben" knows what went wrong last time.
  * The first deal is fixed (the same on the server and in the browser), every
- * later one is fresh.
+ * later one is fresh. Give it a new `key` when the questions change.
  */
-export function Quiz() {
-  const [deck, setDeck] = useState<Card[]>(() => deal(QUIZ, 2611));
+export function Quiz({ packId, questions, seed = 2611 }: { packId: string; questions: readonly QuizQuestion[]; seed?: number }) {
+  const record = useEmber((s) => s.answerLearnQuiz);
+  const [deck, setDeck] = useState<Dealt[]>(() => deal(questions, seed));
   const [index, setIndex] = useState(0);
   const [chosen, setChosen] = useState<number | null>(null);
   const [missed, setMissed] = useState<QuizQuestion[]>([]);
   const [right, setRight] = useState(0);
 
   const card = deck[index];
-  const restart = (questions: readonly QuizQuestion[]) => {
-    setDeck(deal(questions, Math.floor(Math.random() * 2 ** 31)));
+  const restart = (list: readonly QuizQuestion[]) => {
+    setDeck(deal(list, Math.floor(Math.random() * 2 ** 31)));
     setIndex(0); setChosen(null); setMissed([]); setRight(0);
   };
   const choose = (option: number) => {
     if (chosen !== null || !card) return;
     setChosen(option);
+    record(packId, card.q.id, option === 0);
     if (option === 0) setRight((n) => n + 1);
     else setMissed((m) => [...m, card.q]);
   };
@@ -51,11 +56,11 @@ export function Quiz() {
         </ProgressRing>
         <p className="num mt-2 text-2xl font-semibold tracking-tight">{right} von {deck.length} richtig</p>
         <p className="max-w-[40ch] text-[13px] text-muted">
-          {missed.length === 0 ? "Fehlerfrei. Das sitzt." : `${missed.length} Fragen gingen daneben. Nimm dir genau die noch einmal vor.`}
+          {missed.length === 0 ? "Fehlerfrei. Das sitzt." : `${missed.length} daneben. Nimm dir genau die noch einmal vor.`}
         </p>
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {missed.length > 0 && <Button variant="primary" onClick={() => restart(missed)}>Falsche wiederholen ({missed.length})</Button>}
-          <Button onClick={() => restart(QUIZ)}><RotateCcw size={15} /> Alle Fragen neu</Button>
+          <Button onClick={() => restart(questions)}><RotateCcw size={15} /> Alle neu mischen</Button>
         </div>
       </div>
     );
@@ -70,7 +75,7 @@ export function Quiz() {
       <div className="mt-2"><ProgressBar value={index / deck.length} /></div>
 
       <div key={`${index}-${card.q.id}`} className="view-turn" style={{ "--turn-x": 1 } as React.CSSProperties}>
-        <p className="mt-6 text-lg font-semibold leading-snug tracking-tight sm:text-xl">{card.q.prompt}</p>
+        <p className="mt-6 whitespace-pre-line text-lg font-semibold leading-snug tracking-tight sm:text-xl">{card.q.prompt}</p>
 
         <div className="mt-4 flex flex-col gap-2">
           {card.order.map((o, i) => {

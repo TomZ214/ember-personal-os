@@ -5,6 +5,7 @@ import { Eye, Shuffle } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Segmented } from "@/components/ui/Segmented";
 import { Badge } from "@/components/ui/misc";
+import { useEmber } from "@/lib/store";
 import { AnswerRow, type Verdict } from "./AnswerRow";
 import {
   AFA_STEPS, EURO_STEPS, GIVEN, NOTES_ASSET, PCT_STEPS, SLIDE_BANK,
@@ -86,12 +87,15 @@ function afaLines(a: Asset): Line[] {
  * Spannen share one bank; the depreciation drill has its own asset.
  */
 export function Practice() {
+  const note = useEmber((s) => s.noteLearnAnswer);
   const [mode, setMode] = useState<Mode>("euro");
   const [bank, setBank] = useState<{ bank: Bank; fromSlide: boolean }>({ bank: SLIDE_BANK, fromSlide: true });
   const [asset, setAsset] = useState<{ asset: Asset; fromNotes: boolean }>({ asset: NOTES_ASSET, fromNotes: true });
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [checked, setChecked] = useState(none);
   const [revealed, setRevealed] = useState(none);
+  /** lines already counted for the day, so checking twice does not count twice */
+  const [counted, setCounted] = useState<string[]>([]);
 
   const lines = mode === "euro" ? euroLines(bank.bank) : mode === "pct" ? pctLines(bank.bank) : afaLines(asset.asset);
   const unitOf = (l: Line): Unit => (l.unit === "pct" ? "pct" : "eur");
@@ -106,7 +110,20 @@ export function Practice() {
   const answered = lines.filter((l) => (answers[l.key] ?? "").trim()).length;
 
   const clear = (prefixes: string[]) => {
-    setAnswers((a) => Object.fromEntries(Object.entries(a).filter(([k]) => !prefixes.some((p) => k.startsWith(p)))));
+    const keep = ([k]: [string, unknown]) => !prefixes.some((p) => k.startsWith(p));
+    setAnswers((a) => Object.fromEntries(Object.entries(a).filter(keep)));
+    setCounted((c) => c.filter((k) => keep([k, null])));
+  };
+  const check = () => {
+    setChecked((c) => ({ ...c, [mode]: true }));
+    const fresh: string[] = [];
+    for (const l of lines) {
+      const n = parseNumber(answers[l.key] ?? "", unitOf(l));
+      if (n === null || counted.includes(l.key)) continue;
+      note(l.ok(n));
+      fresh.push(l.key);
+    }
+    if (fresh.length) setCounted((c) => [...c, ...fresh]);
   };
   const next = () => {
     if (mode === "afa") {
@@ -136,7 +153,7 @@ export function Practice() {
 
         <form
           className="panel p-5"
-          onSubmit={(e) => { e.preventDefault(); setChecked((c) => ({ ...c, [mode]: true })); }}
+          onSubmit={(e) => { e.preventDefault(); check(); }}
         >
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-[15px] font-semibold">

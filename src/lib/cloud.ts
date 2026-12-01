@@ -71,6 +71,7 @@ export function collectCloudData(): CloudData {
     alarms: s.alarms,
     nutrition: s.nutrition,
     pet: s.pet,
+    learn: s.learn,
     settings: s.settings,
     completionLog: s.completionLog,
     vaultBlob: localStorage.getItem(VAULT_STORAGE_KEY),
