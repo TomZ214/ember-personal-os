@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { SPRING, card, row } from "@/lib/motion";
 import { useTickHold } from "@/hooks/useTickHold";
@@ -299,6 +299,20 @@ function ListView({ onEdit }: { onEdit: (task: Task) => void }) {
     [tasks],
   );
 
+  // stable, so the memoised rows only render again when their own task changes
+  const toggle = useCallback(
+    (task: Task, origin: { x: number; y: number }) => {
+      if (task.status === "done") {
+        updateTask(task.id, { status: "todo" });
+        return;
+      }
+      if (!tick(task.id)) return;
+      // burst from the centre of the checkbox that was just ticked
+      celebrate(task.title, origin);
+    },
+    [tick, updateTask],
+  );
+
   if (sorted.length === 0)
     return (
       <div className="panel">
@@ -308,67 +322,86 @@ function ListView({ onEdit }: { onEdit: (task: Task) => void }) {
 
   return (
     <div className="panel divide-y divide-white/[0.05] overflow-hidden">
-      <AnimatePresence initial={false}>
-      {sorted.map((task) => {
-        const done = task.status === "done";
-        const ticked = done || checking.has(task.id);
-        const overdue = task.due && task.due < todayKey() && !done;
-        return (
-          <motion.div
-            // The list is sorted, open tasks first, so finishing one moves it.
-            // Keyed by state as well: the row closes where it was and opens
-            // among the finished ones. Travelling there instead drags it
-            // across every row in between, text over text.
-            key={`${task.id}:${done ? "done" : "open"}`}
-            initial={row.initial}
-            animate={row.animate}
-            exit={row.exit}
-            className="cursor-pointer overflow-hidden transition-colors hover:bg-white/[0.03]"
-            onClick={() => onEdit(task)}
-          >
-          <div className="flex items-center gap-3 px-4 py-3">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                if (done) {
-                  updateTask(task.id, { status: "todo" });
-                  return;
-                }
-                if (!tick(task.id)) return;
-                // burst from the centre of the checkbox that was just ticked
-                const r = e.currentTarget.getBoundingClientRect();
-                celebrate(task.title, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
-              }}
-              aria-label={done ? t("tasks.reopen") : t("tasks.complete")}
-              // the box is 18px; the hit area reaches ~34px around it
-              className="group/check relative shrink-0 before:absolute before:-inset-2 before:content-['']"
-            >
-              <CheckMark checked={ticked} className={ticked ? "" : "group-hover/check:border-success group-hover/check:bg-success/15"} />
-            </button>
-            <span className={`min-w-0 flex-1 truncate text-sm transition-colors duration-200 ${ticked ? "text-faint line-through decoration-white/30" : ""}`}>{task.title}</span>
-            {task.tags.slice(0, 2).map((tag) => (
-              <span key={tag} className="hidden items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-faint sm:flex">
-                <Tag size={10} /> {tag}
-              </span>
-            ))}
-            {task.due && (
-              <span className={`num shrink-0 text-xs ${overdue ? "font-medium text-danger" : "text-faint"}`}>
-                {friendlyDay(task.due, lang)}{task.time ? ` · ${task.time}` : ""}
-              </span>
-            )}
-            <span
-              className="h-1.5 w-1.5 shrink-0 rounded-full"
-              style={{ background: PRIORITY_META[task.priority].color }}
-              title={t(`priority.${task.priority}`)}
-            />
-          </div>
-          </motion.div>
-        );
-      })}
+      {/* The rows have no `layout` animation, so a row coming or going does
+          not need the others to measure again. Left at its default (true),
+          Framer hands every row a fresh context on each render and all of
+          them render again, memo or not. */}
+      <AnimatePresence initial={false} presenceAffectsLayout={false}>
+      {sorted.map((task) => (
+        <TaskListRow
+          // The list is sorted, open tasks first, so finishing one moves it.
+          // Keyed by state as well: the row closes where it was and opens
+          // among the finished ones. Travelling there instead drags it
+          // across every row in between, text over text.
+          key={`${task.id}:${task.status === "done" ? "done" : "open"}`}
+          task={task}
+          ticked={task.status === "done" || checking.has(task.id)}
+          onEdit={onEdit}
+          onToggle={toggle}
+          t={t}
+          lang={lang}
+        />
+      ))}
       </AnimatePresence>
     </div>
   );
 }
+
+/**
+ * One row of the list, memoised: ticking a task renders that row again, not
+ * all of them. With a few hundred tasks that was the whole cost of a click.
+ */
+const TaskListRow = memo(function TaskListRow({ task, ticked, onEdit, onToggle, t, lang }: {
+  task: Task;
+  ticked: boolean;
+  onEdit: (task: Task) => void;
+  onToggle: (task: Task, origin: { x: number; y: number }) => void;
+  t: ReturnType<typeof useT>;
+  lang: ReturnType<typeof useLang>;
+}) {
+  const done = task.status === "done";
+  const overdue = task.due && task.due < todayKey() && !done;
+  return (
+    <motion.div
+      initial={row.initial}
+      animate={row.animate}
+      exit={row.exit}
+      className="list-row cursor-pointer overflow-hidden transition-colors hover:bg-white/[0.03]"
+      onClick={() => onEdit(task)}
+    >
+      <div className="flex items-center gap-3 px-4 py-3">
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            const r = e.currentTarget.getBoundingClientRect();
+            onToggle(task, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          }}
+          aria-label={done ? t("tasks.reopen") : t("tasks.complete")}
+          // the box is 18px; the hit area reaches ~34px around it
+          className="group/check relative shrink-0 before:absolute before:-inset-2 before:content-['']"
+        >
+          <CheckMark checked={ticked} className={ticked ? "" : "group-hover/check:border-success group-hover/check:bg-success/15"} />
+        </button>
+        <span className={`min-w-0 flex-1 truncate text-sm transition-colors duration-200 ${ticked ? "text-faint line-through decoration-white/30" : ""}`}>{task.title}</span>
+        {task.tags.slice(0, 2).map((tag) => (
+          <span key={tag} className="hidden items-center gap-1 rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-faint sm:flex">
+            <Tag size={10} /> {tag}
+          </span>
+        ))}
+        {task.due && (
+          <span className={`num shrink-0 text-xs ${overdue ? "font-medium text-danger" : "text-faint"}`}>
+            {friendlyDay(task.due, lang)}{task.time ? ` · ${task.time}` : ""}
+          </span>
+        )}
+        <span
+          className="h-1.5 w-1.5 shrink-0 rounded-full"
+          style={{ background: PRIORITY_META[task.priority].color }}
+          title={t(`priority.${task.priority}`)}
+        />
+      </div>
+    </motion.div>
+  );
+});
 
 /* ---------------- editor ---------------- */
 
