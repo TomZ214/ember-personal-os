@@ -38,7 +38,7 @@ export interface SortItem {
 
 /** hand-built parts a pack can bring along; the UI maps them to components */
 export type PackSheet = "controlling";
-export type PackMode = "rechnen";
+export type PackMode = "rechnen" | "abrechnung";
 
 export interface LearnPack {
   /** slug, stable forever: progress hangs on it */

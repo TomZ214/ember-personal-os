@@ -13,6 +13,7 @@ import { ExamSim } from "@/components/learn/ExamSim";
 import { Practice } from "@/components/learn/Practice";
 import { Quiz } from "@/components/learn/Quiz";
 import { SortGame } from "@/components/learn/SortGame";
+import { TaxPractice } from "@/components/learn/TaxPractice";
 import { packById } from "@/lib/learn/packs";
 import { buildSession, cardKey, cramOrder, examOf } from "@/lib/learn/srs";
 import type { LearnPack } from "@/lib/learn/types";
@@ -30,7 +31,7 @@ const TITLES: Record<string, string> = {
 /** hand-built Spickzettel, by the pack's `sheet` */
 const SHEETS = { controlling: CheatSheet } as const;
 /** hand-built exercise modes, by id */
-const MODES = { rechnen: Practice } as const;
+const MODES = { rechnen: Practice, abrechnung: TaxPractice } as const;
 
 function Missing({ pack }: { pack?: LearnPack }) {
   return (
