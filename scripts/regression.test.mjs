@@ -1184,6 +1184,48 @@ test("learn: the slide's bank adds up, answers read German input, and both round
   assert.match(readFileSync(path.join(root, "src/components/shell/nav.ts"), "utf8"), /href: "\/lernen"/);
 });
 
+test("learn: Kapitalerträge add up like the Spickzettel, FIFO takes the oldest pieces, new tasks stay sane", () => {
+  const K = sourceLoader({}, { Intl })("src/lib/learn/kapitalertraege.ts");
+  const values = (steps) => Object.fromEntries(steps.map((s) => [s.id, s.value]));
+  // the two examples on the Spickzettel
+  assert.deepEqual(values(K.interestSteps(K.SHEET_INTEREST)), { netto: 400, brutto: 554.17, steuern: 154.17, einnahmen: 1554.17, einkuenfte: 554.17 });
+  assert.deepEqual(values(K.saleSteps(K.SHEET_SALE)), {
+    kurswert: 9000, vspesen: 90, erloes: 8910, kaufwert: 6500, kspesen: 65, ak: 6565, gewinn: 2345, stpfl: 2000, steuern: 527.5, gutschrift: 8382.5,
+  });
+  assert.equal(K.saleSteps(K.SHEET_SALE).find((s) => s.id === "kaufwert").worked, "100 × 40,00 + 50 × 50,00 = 6.500,00 €");
+  // a FSA only partly at this bank: the Einkünfte are less than the taxed gross
+  assert.equal(values(K.interestSteps({ credit: 1000, exempt: 600, church: false, married: false })).einkuenfte, 143.29);
+  // FIFO
+  assert.deepEqual([...K.fifo([{ qty: 80, price: 30 }, { qty: 120, price: 35 }], 100)].map((l) => [l.qty, l.price]), [[80, 30], [20, 35]]);
+  assert.deepEqual([...K.fifo([{ qty: 120, price: 25 }, { qty: 80, price: 30 }], 100)].map((l) => [l.qty, l.price]), [[100, 25]]);
+  // a gain below the free FSA leaves nothing to tax
+  const small = values(K.saleSteps({ lots: [{ qty: 10, price: 100 }, { qty: 10, price: 100 }], sold: 10, price: 110, exemptLeft: 1000, church: true }));
+  assert.equal(small.stpfl, 0);
+  assert.equal(small.steuern, 0);
+  assert.equal(small.gutschrift, small.erloes);
+  // a cent or two is a rounding path, three are a mistake
+  assert.ok(K.checkMoney(554.16, 554.17) && K.checkMoney(554.19, 554.17));
+  assert.ok(!K.checkMoney(554.2, 554.17));
+  assert.equal(K.fmtRate(0.26375), "26,375 %");
+  assert.equal(K.fmtEur(8382.5), "8.382,50 €");
+  // generated tasks: deterministic and plausible
+  for (let seed = 1; seed <= 400; seed++) {
+    const i = K.makeInterest(seed);
+    assert.deepEqual(K.makeInterest(seed), i);
+    assert.ok(i.credit > i.exempt && i.exempt <= (i.married ? 2000 : 1000), `interest ${seed}`);
+    const iv = values(K.interestSteps(i));
+    assert.ok(iv.brutto > iv.netto && iv.einkuenfte >= 0 && iv.einnahmen >= iv.einkuenfte, `interest ${seed}`);
+    const t = K.makeSale(seed);
+    assert.deepEqual(K.makeSale(seed), t);
+    const owned = t.lots.reduce((n, l) => n + l.qty, 0);
+    assert.ok(t.sold >= 5 && t.sold <= owned && t.sold % 5 === 0, `sale ${seed}: ${t.sold} of ${owned}`);
+    const v = values(K.saleSteps(t));
+    assert.ok(v.gewinn > 0 && v.stpfl >= 0 && v.stpfl <= v.gewinn, `sale ${seed}`);
+    assert.ok(v.gutschrift <= v.erloes && v.ak > v.kaufwert, `sale ${seed}`);
+    for (const x of Object.values(v)) assert.equal(Math.round(x * 100) / 100, x, `sale ${seed}: whole cents`);
+  }
+});
+
 test("learn packs: every topic is well-formed, so progress can hang on its ids", () => {
   const { PACKS } = sourceLoader({}, { Intl })("src/lib/learn/packs/index.ts");
   const KEY = /^[a-z0-9-]{1,60}:[A-Za-z0-9_-]{1,80}$/; // the key cleanProgress keeps
@@ -1222,7 +1264,7 @@ test("learn packs: every topic is well-formed, so progress can hang on its ids",
         sids.add(it.id);
       }
     }
-    for (const m of p.modes ?? []) assert.ok(["rechnen"].includes(m.id), `${p.id}: unknown mode ${m.id}`);
+    for (const m of p.modes ?? []) assert.ok(["rechnen", "abrechnung"].includes(m.id), `${p.id}: unknown mode ${m.id}`);
   }
 });
 

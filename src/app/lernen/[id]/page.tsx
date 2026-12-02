@@ -16,7 +16,7 @@ import { ExamSheet } from "@/components/learn/sheets";
 import { packById } from "@/lib/learn/packs";
 import { buildSession, examOf, packStats } from "@/lib/learn/srs";
 
-const MODE_ICON = { rechnen: Calculator } as const;
+const MODE_ICON = { rechnen: Calculator, abrechnung: Calculator } as const;
 
 /** one topic: where it stands, and every way to learn it */
 export default function LernThemaPage() {
