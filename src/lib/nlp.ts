@@ -53,13 +53,13 @@ function parseWhen(input: string): When | null {
     return false;
   };
 
-  matchedDate = consume(/\s(today|heute)\s/i, () => { date = startOfDay(new Date()); }) || matchedDate;
-  matchedDate = consume(/\s(tomorrow|morgen)\s/i, () => { date = addDays(startOfDay(new Date()), 1); }) || matchedDate;
-  matchedDate = consume(/\s(übermorgen)\s/i, () => { date = addDays(startOfDay(new Date()), 2); }) || matchedDate;
+  matchedDate = consume(/\s(?:(?:at|um|am|on)\s+)?(today|heute)\s/i, () => { date = startOfDay(new Date()); }) || matchedDate;
+  matchedDate = consume(/\s(?:(?:at|um|am|on)\s+)?(tomorrow|morgen)\s/i, () => { date = addDays(startOfDay(new Date()), 1); }) || matchedDate;
+  matchedDate = consume(/\s(?:(?:at|um|am|on)\s+)?übermorgen\s/i, () => { date = addDays(startOfDay(new Date()), 2); }) || matchedDate;
 
   if (!matchedDate) {
     const names = Object.keys(WEEKDAYS).join("|");
-    matchedDate = consume(new RegExp(`\\s(${names})\\s`, "i"), (m) => {
+    matchedDate = consume(new RegExp(`\\s(?:(?:at|um|am|on)\\s+)?(${names})\\s`, "i"), (m) => {
       const target = WEEKDAYS[m[1].toLowerCase()];
       let d = addDays(startOfDay(new Date()), 1);
       while (d.getDay() !== target) d = addDays(d, 1);
@@ -84,7 +84,7 @@ function parseWhen(input: string): When | null {
       if (d.getMonth() !== month || d.getDate() !== day) continue;
       date = d;
       matchedDate = true;
-      text = text.slice(0, m.index) + (timePrefix ? ` ${timePrefix} ` : " ") + text.slice(m.index + m[0].length);
+      text = text.slice(0, m.index) + " " + text.slice(m.index + m[0].length);
       break;
     }
   }
@@ -97,10 +97,10 @@ function parseWhen(input: string): When | null {
   // time: "14:30", "14.30 uhr", "2pm", "2:30pm", "at 9"
   let start = 9 * 60;
   let matchedTime = false;
-  for (const m of text.matchAll(/\s(?:(at|um)\s+)?(\d{1,2})[:.](\d{2})(\.)?(?:\s*(am|pm|uhr))?(?=\s)/gi)) {
+  for (const m of text.matchAll(/\s(?:(at|um|am|on)\s+)?(\d{1,2})[:.](\d{2})(\.)?(?:\s*(am(?=\s*$)|pm|uhr))?(?=\s)/gi)) {
     const [, prefix, hour, minute, trailingDot, suffix] = m;
     const ap = suffix?.toLowerCase();
-    if (trailingDot && !prefix && ap !== "uhr") continue;
+    if (trailingDot && !/^(at|um)$/i.test(prefix ?? "") && ap !== "uhr") continue;
     let h = Number(hour);
     const min = Number(minute);
     if (h > 23 || min > 59) continue;
@@ -112,7 +112,7 @@ function parseWhen(input: string): When | null {
     break;
   }
   if (!matchedTime) {
-    matchedTime = consume(/\s([01]?\d|2[0-3])\s?(am|pm|uhr)\s/i, (m) => {
+    matchedTime = consume(/\s(?:(?:at|um|am|on)\s+)?([01]?\d|2[0-3])\s*(am(?=\s*$)|pm|uhr)\s/i, (m) => {
       let h = parseInt(m[1]);
       const ap = m[2].toLowerCase();
       if (ap === "pm" && h < 12) h += 12;

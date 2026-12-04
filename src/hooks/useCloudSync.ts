@@ -106,9 +106,11 @@ export async function startFresh(): Promise<void> {
 
 const INBOX_PRIORITIES = ["low", "medium", "high", "urgent"] as const;
 const INBOX_RECURRENCES = ["none", "daily", "weekly", "monthly"] as const;
+const INBOX_BATCH_SIZE = 200; // Stay below the store's receipt limit.
 
 /** Persist the import and its receipt before acknowledging the inbox rows. */
 async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> {
+  let added = 0;
   try {
     const pending = await readInboxTasks(uid);
     if (!isCurrent()) return;
@@ -118,42 +120,49 @@ async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> 
     if (stillOffered.length !== receipts.length) {
       useEmber.setState({ importedInboxIds: Object.fromEntries(stillOffered) });
     }
-    if (pending.length === 0) return;
-    const { addTask, tasks, importedInboxIds } = useEmber.getState();
-    const imported = new Set([...Object.keys(importedInboxIds), ...tasks.map((t) => t.sharedId)]);
-    let added = 0;
-    for (const t of pending) {
-      const priority = INBOX_PRIORITIES.find((p) => p === t.priority) ?? "medium";
-      const recurrence = INBOX_RECURRENCES.find((r) => r === t.recurrence) ?? "none";
-      addTask({
-        title: t.title,
-        notes: [t.notes, t.sender ? `Von ${t.sender}` : null].filter(Boolean).join("\n") || undefined,
-        tags: ["family"],
-        priority,
-        due: t.due ?? undefined,
-        time: t.time ?? undefined,
-        repeat: t.repeat ?? undefined,
-        recurrence: t.repeat ? "none" : recurrence,
-        sharedId: t.id,
-      });
-      if (!imported.has(t.id)) added++;
-    }
-
     const { storage, name } = useEmber.persist.getOptions();
     if (!storage || !name) return;
-    const stored = await storage.getItem(name);
-    const ids = pending.map((t) => t.id);
-    if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) return;
-    await acknowledgeInboxTasks(uid, ids, isCurrent);
-    if (!isCurrent()) return;
-    useEmber.setState((s) => ({
-      importedInboxIds: Object.fromEntries(Object.entries(s.importedInboxIds).filter(([id]) => !offered.has(id))),
-    }));
-    if (added) {
-      toast(added === 1 ? "1 neue Aufgabe von der Familie" : `${added} neue Aufgaben von der Familie`);
+    // Clear existing receipts first so imports cannot evict receipts for later batches.
+    const { addTask, tasks, importedInboxIds } = useEmber.getState();
+    const ordered = [
+      ...pending.filter((t) => importedInboxIds[t.id]),
+      ...pending.filter((t) => !importedInboxIds[t.id]),
+    ];
+    const imported = new Set([...Object.keys(importedInboxIds), ...tasks.map((t) => t.sharedId)]);
+    for (let offset = 0; offset < ordered.length; offset += INBOX_BATCH_SIZE) {
+      const batch = ordered.slice(offset, offset + INBOX_BATCH_SIZE);
+      for (const t of batch) {
+        const priority = INBOX_PRIORITIES.find((p) => p === t.priority) ?? "medium";
+        const recurrence = INBOX_RECURRENCES.find((r) => r === t.recurrence) ?? "none";
+        addTask({
+          title: t.title,
+          notes: [t.notes, t.sender ? `Von ${t.sender}` : null].filter(Boolean).join("\n") || undefined,
+          tags: ["family"],
+          priority,
+          due: t.due ?? undefined,
+          time: t.time ?? undefined,
+          repeat: t.repeat ?? undefined,
+          recurrence: t.repeat ? "none" : recurrence,
+          sharedId: t.id,
+        });
+      }
+
+      const stored = await storage.getItem(name);
+      const ids = batch.map((t) => t.id);
+      if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) return;
+      await acknowledgeInboxTasks(uid, ids, isCurrent);
+      if (!isCurrent()) return;
+      const confirmed = new Set(ids);
+      useEmber.setState((s) => ({
+        importedInboxIds: Object.fromEntries(Object.entries(s.importedInboxIds).filter(([id]) => !confirmed.has(id))),
+      }));
+      added += batch.filter((t) => !imported.has(t.id)).length;
     }
   } catch {
     // Leave rows available for retry if the inbox or local storage failed.
+  }
+  if (added && isCurrent()) {
+    toast(added === 1 ? "1 neue Aufgabe von der Familie" : `${added} neue Aufgaben von der Familie`);
   }
 }
 

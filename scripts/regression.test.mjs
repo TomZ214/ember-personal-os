@@ -53,14 +53,13 @@ function sourceLoader(mocks = {}, globals = {}) {
   return (file) => load(path.join(root, file));
 }
 
-function syncFixture({ family = true, localStorage = storage() } = {}) {
+function syncFixture({ family = true, localStorage = storage(), inbox = family ? [{ id: "family-task", title: "Family task" }] : [] } = {}) {
   let effect, auth;
   let session = { user: { id: "user", email: "test@example.com" } };
   let pulls = 0, claims = 0, pushes = 0;
   const uploads = [], acknowledgements = [];
   const remote = new Map();
   let pull = async (uid) => remote.get(uid) ?? null;
-  let inbox = family ? [{ id: "family-task", title: "Family task" }] : [];
   let acknowledge = async () => {};
   let beforePush = async () => {};
   const timers = new Map();
@@ -123,7 +122,7 @@ function syncFixture({ family = true, localStorage = storage() } = {}) {
     readInboxTasks: async () => { claims++; return inbox; },
     acknowledgeInboxTasks: async (_uid, ids) => {
       acknowledgements.push(ids);
-      await acknowledge();
+      await acknowledge(ids);
       inbox = inbox.filter((row) => !ids.includes(row.id));
     },
     reconcileSharedTasks: async () => {},
@@ -2862,6 +2861,27 @@ test("startFresh clears inbox receipts before the new account starts syncing", a
   cleanup();
 });
 
+function envArrayNames(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
+  const names = [];
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text.endsWith("_ENV")) {
+      let initializer = node.initializer;
+      while (initializer && (ts.isAsExpression(initializer) || ts.isSatisfiesExpression(initializer) || ts.isParenthesizedExpression(initializer))) {
+        initializer = initializer.expression;
+      }
+      if (initializer && ts.isArrayLiteralExpression(initializer)) {
+        for (const value of initializer.elements) {
+          if (ts.isStringLiteralLike(value)) names.push(value.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return names;
+}
+
 // Docs match the code: no removed modules, a complete .env.example, the real cron interval.
 test("Docs: no contacts module, .env.example lists every variable, cron comment matches schedule", () => {
   const read = (file) => readFileSync(path.join(root, file), "utf8");
@@ -2893,16 +2913,20 @@ test("Docs: no contacts module, .env.example lists every variable, cron comment 
   const listed = new Set([...example.matchAll(/^([A-Z0-9_]+)=/gm)].map((m) => m[1]));
   const runtime = new Set(["NODE_ENV", "URL", "COMMIT_REF", "NEXT_PUBLIC_APP_REVISION"]);
   const used = new Set();
-  const walk = (dir) => {
+  const walk = (dir, scanEnvArrays = false) => {
     for (const entry of require("node:fs").readdirSync(path.join(root, dir), { withFileTypes: true })) {
       const rel = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(rel);
-      else if (/\.(ts|tsx|mts)$/.test(entry.name)) {
-        for (const m of read(rel).matchAll(/process\.env\.([A-Z0-9_]+)/g)) used.add(m[1]);
+      if (entry.isDirectory()) walk(rel, scanEnvArrays);
+      else if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(entry.name)) {
+        const source = read(rel);
+        for (const m of source.matchAll(/process\.env\.([A-Z0-9_]+)/g)) used.add(m[1]);
+        if (scanEnvArrays) {
+          for (const name of envArrayNames(rel, source)) used.add(name);
+        }
       }
     }
   };
-  walk("src");
+  walk("src", true);
   walk("netlify");
   for (const name of used) {
     if (!runtime.has(name)) assert.ok(listed.has(name), `.env.example misses ${name}`);
@@ -2936,4 +2960,268 @@ test("Dependabot watches npm, GitHub Actions and Cargo every week", () => {
   }
   assert.ok(existsSync(path.join(root, "src-tauri/Cargo.toml")));
   assert.ok(existsSync(path.join(root, "package-lock.json")));
+});
+
+// Review: quick-entry titles keep location words and drop date/time prefixes.
+test("quick-add removes prefixes and treats am as a location word when text follows", () => {
+  const DateAtNoon = class extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 4, 12]));
+    }
+  };
+  const { parseQuickTask } = sourceLoader({}, { Date: DateAtNoon })("src/lib/nlp.ts");
+  for (const [input, title, due, time] of [
+    ["Arzt um 10.05.2027", "Arzt", "2027-05-10", undefined],
+    ["Termin am 9.12 Uhr", "Termin", "2026-12-04", "09:12"],
+    ["Treffen um 14:30", "Treffen", "2026-12-04", "14:30"],
+    ["Arzt am Montag", "Arzt", "2026-12-07", undefined],
+    ["Call 9.30 am", "Call", "2026-12-04", "09:30"],
+    ["Call 9.30 am Bahnhof", "Call am Bahnhof", "2026-12-04", "09:30"],
+    ["Call 12.30 am", "Call", "2026-12-04", "00:30"],
+    ["Call 12.30 am Bahnhof", "Call am Bahnhof", "2026-12-04", "12:30"],
+    ["Call 2.30 pm outside", "Call outside", "2026-12-04", "14:30"],
+  ]) {
+    assert.deepEqual({ ...parseQuickTask(input) }, { title, due, time }, input);
+  }
+});
+
+// Review: outlying vault timestamps cannot displace credible edits or extend retention.
+test("vault caps timestamps from a fast clock at now + 5 minutes, on disk too", async () => {
+  let now = Date.parse("2026-12-04T12:00:00Z");
+  const load = sourceLoader({}, {
+    Date: class extends Date { static now() { return now; } },
+    localStorage: storage(),
+  });
+  const crypto = load("src/lib/crypto.ts");
+  const { mergeVaultConflicts, pruneVaultTombstones, queueVaultConflict } = load("src/lib/vaultConflicts.ts");
+  const iso = (ms) => new Date(ms).toISOString();
+  const future = "2099-01-01T00:00:00.000Z";
+  const capped = iso(now + 5 * 60_000);
+  const merge = async (local, remote) => {
+    const raw = crypto.saveVaultBlob(await encryptVaultRecords({ crypto }, local), crypto.readVaultBlob());
+    queueVaultConflict(JSON.stringify(await encryptVaultRecords({ crypto }, remote)));
+    assert.equal((await mergeVaultConflicts(vaultTestPass, local, raw)).status, "mergedConflict");
+    return readVaultRecords({ crypto });
+  };
+
+  // a device whose clock runs ahead changes a password: the change itself is kept...
+  const older = { ...vaultTestEntry("pw", "old password"), updatedAt: iso(now - 3_600_000) };
+  const fast = { ...vaultTestEntry("pw", "new password"), updatedAt: future };
+  let saved = await merge([older, { id: "gone", deletedAt: iso(now - 1000) }], [fast, { id: "gone", deletedAt: future }]);
+  // ...but saved with the capped time, tombstones included
+  assert.deepEqual(saved, [{ ...fast, updatedAt: capped }, { id: "gone", deletedAt: capped }]);
+
+  // ten minutes later a real edit on another device beats it instead of losing for months
+  now += 10 * 60_000;
+  const later = { ...vaultTestEntry("pw", "later password"), updatedAt: iso(now) };
+  saved = await merge(saved, [later]);
+  assert.deepEqual(saved[0], later);
+
+  // equal capped times: the local record stays (ties favor local)
+  const tieLocal = { ...vaultTestEntry("tie", "local"), updatedAt: future };
+  saved = await merge([tieLocal], [{ ...tieLocal, secret: "remote", updatedAt: "2100-01-01T00:00:00.000Z" }]);
+  assert.equal(saved[0].secret, "local");
+
+  // a future-dated tombstone still expires 90 days after its capped time
+  const tomb = [{ id: "gone", deletedAt: capped }];
+  now = Date.parse(capped) + 90 * 86_400_000;
+  assert.equal(pruneVaultTombstones(tomb).length, 1);
+  now++;
+  assert.equal(pruneVaultTombstones(tomb).length, 0);
+});
+
+// Review: large family inboxes drain in durable batches and read past the Supabase row cap.
+test("family inbox imports and acknowledges all 1200 tasks exactly once across a retry", async (t) => {
+  const inbox = Array.from({ length: 1200 }, (_, i) => ({ id: "family-" + i, title: "Task " + i }));
+  const f = syncFixture({ inbox });
+  const confirmed = [];
+  let retry = true;
+  f.setAcknowledge(async (ids) => {
+    const { tasks, importedInboxIds } = JSON.parse(f.localStorage.getItem("ember-os")).state;
+    assert.ok(ids.length <= 200);
+    assert.ok(Object.keys(importedInboxIds).length <= 500);
+    const saved = new Set(tasks.map((task) => task.sharedId));
+    assert.ok(ids.every((id) => saved.has(id) && importedInboxIds[id]));
+    if (retry && confirmed.length > 0) {
+      retry = false;
+      throw new Error("temporary failure");
+    }
+    confirmed.push(...ids);
+  });
+  t.after(f.setup());
+  await f.run(0);
+  assert.ok(confirmed.length > 0 && confirmed.length < inbox.length);
+  await f.api.cloudSyncNow();
+  await f.api.cloudSyncNow();
+  const expected = new Set(inbox.map((row) => row.id));
+  assert.equal(confirmed.length, inbox.length);
+  assert.deepEqual(new Set(confirmed), expected);
+  assert.equal(f.state.tasks.length, inbox.length);
+  assert.deepEqual(new Set(f.state.tasks.map((task) => task.sharedId)), expected);
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), []);
+});
+
+test("family inbox paginates beyond 1000 rows and batches account-scoped deletes", async () => {
+  const rows = Array.from({ length: 1200 }, (_, i) => ({ id: String(i).padStart(4, "0") }));
+  const removed = [];
+  const pages = [];
+  let live = rows;
+  const eq = (column, value) => assert.deepEqual([column, value], ["user_id", "owner"]);
+  const sb = {
+    from(table) {
+      assert.equal(table, "task_inbox");
+      return {
+        select: () => {
+          let cursor = "";
+          const query = {
+            eq: (column, value) => { eq(column, value); return query; },
+            order: (column) => { assert.equal(column, "id"); return query; },
+            gt: (column, id) => { assert.equal(column, "id"); cursor = id; return query; },
+            range: async (start, end) => {
+              const data = live.filter((row) => row.id > cursor).slice(start, Math.min(end + 1, start + 1000));
+              pages.push(data.length);
+              // Another device acknowledges some of the earlier rows between reads.
+              if (pages.length === 1) live = rows.slice(50);
+              return { data, error: null };
+            },
+          };
+          return query;
+        },
+        delete: () => ({
+          eq: (column, value) => {
+            eq(column, value);
+            return { in: async (field, ids) => {
+              assert.equal(field, "id");
+              assert.ok(ids.length <= 100);
+              removed.push(...ids);
+              return { error: null };
+            } };
+          },
+        }),
+      };
+    },
+  };
+  const load = sourceLoader({ "@supabase/supabase-js": { createClient: () => sb } }, { process: { env: supabaseEnv } });
+  const { readInboxTasks, acknowledgeInboxTasks } = load("src/lib/cloud.ts");
+  const pending = Array.from(await readInboxTasks("owner"));
+  assert.deepEqual(pending, rows);
+  assert.ok(pages.length > 1);
+
+  const ids = pending.map((row) => row.id);
+  await acknowledgeInboxTasks("owner", ids, () => true);
+  assert.deepEqual(removed, ids);
+  removed.length = 0;
+  await acknowledgeInboxTasks("owner", ids, () => removed.length === 0);
+  assert.ok(removed.length > 0 && removed.length <= 100);
+});
+
+// Review: AI probes reflect auth configuration as well as provider keys.
+test("AI and nutrition GET probes report environments where POST is configured", async () => {
+  const production = { NODE_ENV: "production", ANTHROPIC_API_KEY: "test-key" };
+  const scenarios = [
+    ["partial Supabase", { ...production, NEXT_PUBLIC_SUPABASE_URL: supabaseEnv.NEXT_PUBLIC_SUPABASE_URL }, false],
+    ["disabled in production", production, false],
+    ["disabled in development", { ...production, NODE_ENV: "development" }, true],
+    ["missing service key", { ...production, ...supabaseEnv }, false],
+    ["configured in production", { ...production, ...supabaseEnv, SUPABASE_SERVICE_ROLE_KEY: "service" }, true],
+    ["missing provider", { NODE_ENV: "development" }, false],
+  ];
+  for (const [name, env, configured] of scenarios) {
+    const load = sourceLoader({
+      "server-only": {},
+      "next/server": { NextResponse: Response },
+      "@anthropic-ai/sdk": {},
+      "@supabase/supabase-js": { createClient: () => assert.fail("GET must not contact Supabase") },
+    }, { process: { env } });
+    for (const file of ["src/app/api/ai/route.ts", "src/app/api/ai/nutrition/route.ts"]) {
+      assert.deepEqual(await (await load(file).GET()).json(), { configured }, name + ": " + file);
+    }
+  }
+});
+
+// Review: env discovery includes variables accessed through named configuration arrays.
+test("env scan finds string literals in *_ENV arrays without mistaking arbitrary lists for env names", () => {
+  const source = [
+    'export const BANK_ENV = ["BANK_ONLY", /* credentials */',
+    "  'SHARED_SECRET',",
+    "] as const;",
+    "const GOOGLE_ENV: string[] = ['GOOGLE_ONLY'];",
+    "const OTHER_ENV = ([",
+    '  "OTHER_ONLY",',
+    "] satisfies string[]);",
+    'const ENV_LABELS = ["IGNORED"];',
+    'BANK_ENV.map((name) => process.env[name]);',
+  ].join("\n");
+  assert.deepEqual(envArrayNames("fixture.ts", source), ["BANK_ONLY", "SHARED_SECRET", "GOOGLE_ONLY", "OTHER_ONLY"]);
+});
+
+// Review: iCloud compose uses IMAP for drafts and SMTP for delivery.
+test("iCloud composes drafts and sends mail with the account address and surfaces transport failures", async () => {
+  const session = { email: "sender@icloud.test", password: "app-password" };
+  const input = { to: "recipient@example.test", subject: "Hello", body: "Mail text" };
+  const expected = { from: session.email, to: input.to, subject: input.subject, text: input.body };
+  const raw = Buffer.from("composed message");
+  const composed = [], sent = [], appended = [];
+  let logouts = 0;
+  let appendResult = { destination: "Drafts" };
+  let appendFailure, smtpFailure;
+  const assertAuth = ({ auth }) => assert.deepEqual({ ...auth }, { user: session.email, pass: session.password });
+  const load = sourceLoader({
+    "server-only": {},
+    "next/server": { NextResponse: Response },
+    "./session": { readSession: async () => session },
+    imapflow: { ImapFlow: class {
+      constructor(options) {
+        assert.equal(options.host, "imap.mail.me.com");
+        assertAuth(options);
+      }
+      async connect() {}
+      async append(folder, message, flags) {
+        appended.push({ folder, message, flags: Array.from(flags) });
+        if (appendFailure) throw appendFailure;
+        return appendResult;
+      }
+      async logout() { logouts++; }
+    } },
+    mailparser: {},
+    "nodemailer/lib/mail-composer": { default: class {
+      constructor({ from, to, subject, text }) { composed.push({ from, to, subject, text }); }
+      compile() { return { build: async () => raw }; }
+    } },
+    nodemailer: { default: { createTransport: (options) => {
+      assert.equal(options.host, "smtp.mail.me.com");
+      assertAuth(options);
+      return { sendMail: async ({ from, to, subject, text }) => {
+        sent.push({ from, to, subject, text });
+        if (smtpFailure) throw smtpFailure;
+      } };
+    } } },
+  }, { console: { error() {} } });
+  const { sendICloud } = load("src/lib/server/icloud.ts");
+  const { POST } = load("src/app/api/icloud/mail/send/route.ts");
+  await sendICloud(input, true);
+  assert.deepEqual(composed, [expected]);
+  assert.deepEqual(appended, [{ folder: "Drafts", message: raw, flags: ["\\Seen", "\\Draft"] }]);
+  assert.equal(logouts, 1);
+  assert.deepEqual(sent, []);
+
+  await sendICloud(input, false);
+  assert.deepEqual(sent, [expected]);
+  assert.equal(appended.length, 1);
+
+  appendResult = false;
+  const skippedDraft = await POST(post({ input, draft: true }));
+  assert.equal(skippedDraft.status, 502);
+  assert.deepEqual(await skippedDraft.json(), { error: "iCloud could not save the draft" });
+
+  appendFailure = new Error("mailbox unavailable");
+  const rejectedDraft = await POST(post({ input, draft: true }));
+  assert.equal(rejectedDraft.status, 502);
+  assert.equal((await rejectedDraft.json()).error, "icloud_error");
+  assert.equal(logouts, 3);
+
+  smtpFailure = new Error("message rejected");
+  const rejectedSend = await POST(post({ input }));
+  assert.equal(rejectedSend.status, 502);
+  assert.match((await rejectedSend.json()).error, /iCloud SMTP rejected the message:.*message rejected/);
 });
