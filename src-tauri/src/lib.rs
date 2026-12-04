@@ -9,6 +9,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+#[cfg(desktop)]
+mod autostart;
+
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -94,11 +97,21 @@ fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
-        // Only enable the first time so we never fight a user who turned it off.
-        if app.autolaunch().is_enabled().unwrap_or(false) == false
-            && std::env::var("EMBER_AUTOSTART_INITIALIZED").is_err()
-        {
-            let _ = app.autolaunch().enable();
+        use tauri_plugin_window_state::AppHandleExt;
+
+        if let Ok(config_dir) = app.path().app_config_dir() {
+            match autostart::claim_default(&config_dir, &app.handle().filename()) {
+                Ok(true)
+                    if std::env::var_os("EMBER_AUTOSTART_INITIALIZED").is_none()
+                        && matches!(app.autolaunch().is_enabled(), Ok(false)) =>
+                {
+                    if let Err(err) = app.autolaunch().enable() {
+                        eprintln!("Could not enable autostart: {err}");
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("Could not initialize autostart: {err}"),
+            }
         }
     }
 

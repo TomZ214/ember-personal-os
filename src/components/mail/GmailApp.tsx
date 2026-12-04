@@ -21,6 +21,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Input, Label, Textarea } from "@/components/ui/inputs";
 import { EmptyState, PageHeader } from "@/components/ui/misc";
 import { toast } from "@/components/ui/toast";
+import { aiErrorText, authenticatedJsonHeaders } from "@/lib/auth-headers";
 
 const BOXES: { id: GmailBox; label: string; icon: typeof Inbox }[] = [
   { id: "inbox", label: "Inbox", icon: Inbox },
@@ -489,11 +490,11 @@ function AiSummary({ mail, enabled }: { mail: GmailDetail; enabled: boolean }) {
     try {
       const res = await fetch("/api/ai", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await authenticatedJsonHeaders(),
         body: JSON.stringify({ kind: "summarize", subject: mail.subject, from: mail.from, body: mail.body }),
       });
       const body = await res.json();
-      if (!res.ok) throw new Error(body.error ?? tr("mail.aiFailed"));
+      if (!res.ok) throw new Error(aiErrorText(body, tr, tr("mail.aiFailed")));
       setSummary(body.summary);
     } catch (e) {
       toast(e instanceof Error ? e.message : tr("mail.summaryFailed"), "error");
@@ -568,13 +569,13 @@ function GmailCompose({
     try {
       const res = await fetch("/api/ai", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await authenticatedJsonHeaders(),
         body: JSON.stringify({
           kind: "replies", subject: replyContext.subject, from: replyContext.from, body: replyContext.body,
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? tr("mail.aiFailed"));
+      if (!res.ok) throw new Error(aiErrorText(data, tr, tr("mail.aiFailed")));
       setReplies(data.replies);
     } catch (e) {
       toast(e instanceof Error ? e.message : tr("mail.smartRepliesFailed"), "error");

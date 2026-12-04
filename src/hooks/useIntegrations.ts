@@ -297,8 +297,11 @@ export function useBank() {
       localStorage.setItem(BANK_CACHE_KEY, JSON.stringify(next));
       markSynced("bank");
       setCache(next);
+      return { ok: true } as const;
     } catch (e) {
-      setSyncError(e instanceof Error ? e.message : String(e));
+      const error = e instanceof Error ? e.message : String(e);
+      setSyncError(error);
+      return { ok: false, error } as const;
     } finally {
       setSyncing(false);
     }

@@ -9,10 +9,11 @@ export async function GET(req: NextRequest) {
 
   if (p.get("error")) return back("?error=bank_link_not_authorized");
   const code = p.get("code");
-  if (!code) return back("?error=bank_link_not_authorized");
+  const state = p.get("state");
+  if (!code || !state) return back("?error=bank_link_not_authorized");
 
   try {
-    const linked = await completeLink(code);
+    const linked = await completeLink(code, state);
     return back(linked ? "?connected=bank" : "?error=bank_link_not_authorized");
   } catch (e) {
     console.error("[bank callback]", e);

@@ -1,6 +1,7 @@
 "use client";
 
 import { supabase } from "./cloud";
+import { authenticatedJsonHeaders } from "./auth-headers";
 
 /**
  * Web Push: the app can reach you when it isn't open.
@@ -149,8 +150,8 @@ export async function sendTestPush(): Promise<string | null> {
   if (!sub) return "This device isn't subscribed yet.";
   const res = await fetch("/api/push/test", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ subscription: sub.toJSON() }),
+    headers: await authenticatedJsonHeaders(),
+    body: JSON.stringify({ endpoint: sub.endpoint }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));

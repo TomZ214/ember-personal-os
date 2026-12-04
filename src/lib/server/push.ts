@@ -39,18 +39,29 @@ export async function sendPush(
   target: PushTarget,
   payload: PushPayload,
 ): Promise<"sent" | "gone" | "failed"> {
-  configure();
+  if (typeof target.endpoint !== "string" || !URL.canParse(target.endpoint)) return "failed";
+  const endpoint = new URL(target.endpoint);
+  if (endpoint.protocol !== "https:" || endpoint.port ||
+      endpoint.username || endpoint.password || endpoint.hash) return "failed";
+  const host = endpoint.hostname;
+  if (
+    host !== "fcm.googleapis.com" &&
+    host !== "updates.push.services.mozilla.com" &&
+    !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:push\.apple\.com|notify\.windows\.com)$/.test(host)
+  ) return "failed";
+
   try {
+    configure();
     await webpush.sendNotification(
-      { endpoint: target.endpoint, keys: { p256dh: target.p256dh, auth: target.auth } },
+      { endpoint: endpoint.href, keys: { p256dh: target.p256dh, auth: target.auth } },
       JSON.stringify(payload),
-      { TTL: 3600 },
+      { TTL: 3600, timeout: 10_000 },
     );
     return "sent";
   } catch (e) {
     const status = (e as { statusCode?: number }).statusCode;
     if (status === 404 || status === 410) return "gone";
-    console.error("[push] send failed", status, e);
+    console.error("[push] send failed", status);
     return "failed";
   }
 }

@@ -1,3 +1,4 @@
+import { checkAiAccess } from "@/lib/server/ai-access";
 import { NextResponse, type NextRequest } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 
@@ -58,6 +59,9 @@ interface Body {
 }
 
 export async function POST(req: NextRequest) {
+  const denied = await checkAiAccess(req);
+  if (denied) return denied;
+
   if (!process.env.ANTHROPIC_API_KEY) {
     return NextResponse.json({ error: "not_configured" }, { status: 503 });
   }

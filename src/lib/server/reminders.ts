@@ -1,4 +1,4 @@
-import type { EventItem, NotificationSettings, Task } from "@/lib/types";
+import { REMINDER_OPTIONS, type EventItem, type NotificationSettings, type Task } from "@/lib/types";
 
 /**
  * Pure decision core for the push cron — kept separate so its timing math is
@@ -12,6 +12,7 @@ import type { EventItem, NotificationSettings, Task } from "@/lib/types";
 
 export const ALLDAY_MIN = 9 * 60; // all-day items anchor to 09:00 local
 export const GRACE_MIN = 15;      // still fire up to 15 min past the due moment
+const MAX_REMINDER_MIN = Math.max(...REMINDER_OPTIONS.map(({ value }) => value));
 
 export interface PushPlanItem {
   key: string;
@@ -108,18 +109,23 @@ export function planNotifications(
 
   // per-event reminders — default 30 min when the event didn't set one
   if (prefs.eventReminders) {
-    for (const ev of state.events ?? []) {
-      if (!occursOn(ev, now.date)) continue;
-      const offset = ev.reminder ?? 30;
-      const dueScalar = dayNumber(now.date) * 1440 + ev.start;
-      if (!shouldFire(now.scalar, dueScalar, offset)) continue;
-      out.push({
-        key: `evtrem-${ev.id}-${now.date}`,
-        title: "📅 Starting soon",
-        body: `${ev.title} ${fmtOffset(Math.max(0, dueScalar - now.scalar))}${ev.location ? ` · ${ev.location}` : ""}.`,
-        url: "/calendar",
-        tag: `ember-event-${ev.id}`,
-      });
+    const firstDay = Math.floor((now.scalar - GRACE_MIN) / 1440);
+    const lastDay = Math.floor((now.scalar + MAX_REMINDER_MIN) / 1440);
+    for (let day = firstDay; day <= lastDay; day++) {
+      const date = new Date(day * 86_400_000).toISOString().slice(0, 10);
+      for (const ev of state.events ?? []) {
+        if (ev.reminder === null || !occursOn(ev, date)) continue;
+        const offset = ev.reminder === undefined ? 30 : ev.reminder;
+        const dueScalar = day * 1440 + ev.start;
+        if (!shouldFire(now.scalar, dueScalar, offset)) continue;
+        out.push({
+          key: `evtrem-${ev.id}-${date}`,
+          title: "📅 Starting soon",
+          body: `${ev.title} ${fmtOffset(Math.max(0, dueScalar - now.scalar))}${ev.location ? ` · ${ev.location}` : ""}.`,
+          url: "/calendar",
+          tag: `ember-event-${ev.id}-${date}`,
+        });
+      }
     }
   }
 

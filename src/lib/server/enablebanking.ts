@@ -19,6 +19,7 @@ import type { BankAccount, BankInstitution, BankTxn } from "@/lib/integrations/t
  */
 
 const BASE = "https://api.enablebanking.com";
+const PENDING_LINK_MINUTES = 15;
 
 export const BANK_ENV = ["ENABLEBANKING_APP_ID", "TOKEN_ENCRYPTION_KEY"];
 
@@ -65,7 +66,7 @@ export function bankConfigured(): { ready: boolean; missing: string[] } {
 export interface BankSession {
   /** set after /auth, before the user returns from their bank */
   authorizationId?: string;
-  state: string;
+  state?: string;
   institutionName: string;
   institutionCountry: string;
   institutionLogo: string;
@@ -160,22 +161,25 @@ export async function startConnection(institution: BankInstitution): Promise<str
     institutionLogo: institution.logo,
     linked: false,
     connectedAt: new Date().toISOString(),
-  } satisfies BankSession, 90);
+  } satisfies BankSession, PENDING_LINK_MINUTES / 1440);
 
   return res.url;
 }
 
 /** called from the callback with the code the bank returned; creates the session */
-export async function completeLink(code: string): Promise<boolean> {
+export async function completeLink(code: string, state: string): Promise<boolean> {
   const session = await readSession<BankSession>(BANK_SESSION);
-  if (!session) return false;
+  if (!session?.state || session.linked || session.state !== state) return false;
+  const age = Date.now() - Date.parse(session.connectedAt);
+  if (!Number.isFinite(age) || age < 0 || age >= PENDING_LINK_MINUTES * 60_000) return false;
+
   const res = await eb<{ session_id: string; accounts: { uid: string }[] }>(`/sessions`, {
     method: "POST",
     body: JSON.stringify({ code }),
   });
   await writeSession(
     BANK_SESSION,
-    { ...session, sessionId: res.session_id, accountUids: res.accounts.map((a) => a.uid), linked: true },
+    { ...session, state: undefined, sessionId: res.session_id, accountUids: res.accounts.map((a) => a.uid), linked: true },
     90,
   );
   return true;

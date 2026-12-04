@@ -92,7 +92,8 @@ export function DataSync() {
       id: "bank", label: `${t("sync.stepBank")}${bank.status?.account ? ` · ${bank.status.account}` : ""}`, icon: Landmark,
       enabled: bank.connected,
       run: async () => {
-        await bank.sync();
+        const result = await bank.sync();
+        if (!result.ok) throw new Error(result.error);
         return t("sync.balancesTx");
       },
     },

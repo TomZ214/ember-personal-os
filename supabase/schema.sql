@@ -248,8 +248,8 @@ create policy "own subs: update" on public.push_subscriptions
 create policy "own subs: delete" on public.push_subscriptions
   for delete using (auth.uid() = user_id);
 
--- send-once ledger: the cron runs every 15 min, this stops repeat pings.
--- key looks like 'digest-2026-07-15' or 'event-<id>-2026-07-15'
+-- Send-once ledger for the two-minute push cron. Older rows use notification
+-- keys; new rows use delivery keys scoped to a notification and subscription.
 create table if not exists public.push_log (
   user_id uuid not null references auth.users (id) on delete cascade,
   key     text not null,
@@ -259,3 +259,32 @@ create table if not exists public.push_log (
 
 alter table public.push_log enable row level security;
 -- only the service role (the cron job) touches this table; no client policies
+
+alter table public.push_log alter column sent_at drop not null;
+alter table public.push_log add column if not exists claim_id uuid;
+alter table public.push_log add column if not exists claim_until timestamptz;
+
+-- Atomically reserve an unsent delivery. A lease outlives one cron invocation
+-- and lets a later run recover if that invocation stopped before finishing.
+create or replace function public.claim_push_delivery(
+  p_user_id uuid, p_notification_key text, p_delivery_key text, p_claim_id uuid
+) returns boolean
+language plpgsql
+set search_path = ''
+as $$
+begin
+  insert into public.push_log as log (user_id, key, sent_at, claim_id, claim_until)
+  select p_user_id, p_delivery_key, null, p_claim_id, now() + interval '2 minutes'
+  where not exists (
+    select 1 from public.push_log
+    where user_id = p_user_id and key = p_notification_key
+  )
+  on conflict (user_id, key) do update
+    set claim_id = excluded.claim_id, claim_until = excluded.claim_until
+    where log.sent_at is null and log.claim_until <= now();
+  return found;
+end;
+$$;
+
+revoke execute on function public.claim_push_delivery(uuid, text, text, uuid) from public, anon, authenticated;
+grant execute on function public.claim_push_delivery(uuid, text, text, uuid) to service_role;

@@ -1743,3 +1743,362 @@ test("pet: the bowl's kibble is not culled away while the bowl is full", () => {
   const empty = src.indexOf("this.kibble.count = 0");
   assert.ok(bounds > 0 && empty > bounds, "kibble bounds must be taken from the full bowl, before it is emptied");
 });
+
+const supabaseEnv = {
+  NEXT_PUBLIC_SUPABASE_URL: "https://project.example",
+  NEXT_PUBLIC_SUPABASE_ANON_KEY: "anon",
+};
+
+function post(body, token) {
+  return new Request("https://ember.example/api", {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(body),
+  });
+}
+
+test("H6: the shared push sender only contacts approved HTTPS services", async () => {
+  const requests = [];
+  let statusCode;
+  const { sendPush } = sourceLoader({
+    "web-push": { default: {
+      setVapidDetails() {},
+      sendNotification: async ({ endpoint }) => {
+        requests.push(endpoint);
+        if (statusCode) throw { statusCode };
+      },
+    } },
+  }, { process: { env: {} }, URL, console: { error() {} } })("src/lib/server/push.ts");
+  const send = (endpoint) => sendPush({ endpoint, p256dh: "key", auth: "secret" }, { title: "Test" });
+
+  const allowed = [
+    "https://fcm.googleapis.com/push",
+    "https://updates.push.services.mozilla.com/push",
+    "https://web.push.apple.com/push",
+    "https://wns.notify.windows.com/push",
+  ];
+  for (const url of allowed) assert.equal(await send(url), "sent");
+  for (const url of [
+    "not a URL",
+    "http://fcm.googleapis.com/push",
+    "https://localhost/push",
+    "https://fcm.googleapis.com:8080/push",
+    "https://fcm.googleapis.com.example/push",
+    "https://notpush.apple.com/push",
+    "https://push.apple.com/push",
+    "https://.push.apple.com/push",
+    "https://notify.windows.com.example/push",
+    "https://fcm.googleapis.com@example.test/push",
+    "https://user@fcm.googleapis.com/push",
+  ]) assert.equal(await send(url), "failed", url);
+  assert.deepEqual(requests, allowed);
+  for (const status of [404, 410, 503]) {
+    statusCode = status;
+    assert.equal(await send(allowed[0]), status === 503 ? "failed" : "gone");
+  }
+});
+
+test("H6: test push requires a verified token and uses only the user's stored keys", async () => {
+  const target = { endpoint: "https://fcm.googleapis.com/device", p256dh: "stored-key", auth: "stored-auth" };
+  const rows = [{ ...target, user_id: "alice" }];
+  const sent = [];
+  const load = sourceLoader({
+    "server-only": {},
+    "@supabase/supabase-js": {
+      createClient: (_url, _key, options) => ({
+        auth: { getUser: async (token) => {
+          assert.equal(options.global.headers.Authorization, `Bearer ${token}`);
+          return { data: { user: token === "alice" || token === "bob" ? { id: token } : null } };
+        } },
+        from: (table) => {
+          assert.equal(table, "push_subscriptions");
+          let matches = rows;
+          return {
+            select() { return this; },
+            eq(column, value) { matches = matches.filter((row) => row[column] === value); return this; },
+            async maybeSingle() { return { data: matches[0] ?? null }; },
+          };
+        },
+      }),
+    },
+    "@/lib/server/push": { pushReady: () => true, sendPush: async (row) => { sent.push(row); return "sent"; } },
+  }, { process: { env: supabaseEnv } });
+  const { POST } = load("src/app/api/push/test/route.ts");
+  const body = { endpoint: target.endpoint, keys: { p256dh: "spoofed" } };
+  assert.equal((await POST(post(body))).status, 401);
+  assert.equal((await POST(post(body, "invalid"))).status, 401);
+  assert.equal((await POST(post(body, "bob"))).status, 404);
+  assert.deepEqual(sent, []);
+  assert.equal((await POST(post(body, "alice"))).status, 200);
+  assert.equal(sent[0].p256dh, target.p256dh);
+  assert.equal(sent[0].auth, target.auth);
+});
+
+test("M4: each AI POST verifies the token, limits the verified user and allows local mode", async () => {
+  let now = Date.UTC(2026, 11, 4);
+  const env = { ...supabaseEnv, ANTHROPIC_API_KEY: "configured" };
+  let calls = 0;
+  const reply = (text) => async () => { calls++; return { content: [{ type: "text", text }] }; };
+  const load = sourceLoader({
+    "server-only": {},
+    "@anthropic-ai/sdk": { default: class {
+      messages = { create: reply("Test response") };
+      beta = { messages: { create: reply('{"items":[]}') } };
+    } },
+    "@supabase/supabase-js": {
+      createClient: () => ({ auth: { getUser: async (token) => {
+        const id = { alice: "u1", "alice-refreshed": "u1", bob: "u2" }[token];
+        return { data: { user: id ? { id } : null } };
+      } } }),
+    },
+    "./cloud": { supabase: async () => ({ auth: { getSession: async () => ({ data: { session: { access_token: "alice" } } }) } }) },
+  }, { process: { env }, Date: class extends Date { static now() { return now; } } });
+  const routes = [
+    [load("src/app/api/ai/route.ts"), { kind: "summarize", body: "Mail" }],
+    [load("src/app/api/ai/briefing/route.ts"), { lang: "en" }],
+    [load("src/app/api/ai/nutrition/route.ts"), { text: "Toast" }],
+  ];
+  const { authenticatedJsonHeaders } = load("src/lib/auth-headers.ts");
+  assert.equal((await authenticatedJsonHeaders()).Authorization, "Bearer alice");
+  for (const [route, body] of routes) {
+    const denied = await route.POST(post(body));
+    assert.equal(denied.status, 401);
+    assert.deepEqual(await denied.json(), { error: "unauthorized", message: "Sign in to use AI." });
+    assert.equal((await route.POST(post(body, "invalid"))).status, 401);
+  }
+  assert.equal(calls, 0);
+  for (let i = 0; i < 10; i++) {
+    const [route, body] = routes[i % routes.length];
+    assert.equal((await route.POST(post(body, "alice"))).status, 200);
+  }
+  for (const [route, body] of routes) {
+    const limited = await route.POST(post(body, "alice-refreshed"));
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).error, "rate_limited");
+    assert.equal(limited.headers.get("Retry-After"), "60");
+  }
+  assert.equal(calls, 10);
+
+  const [mail, body] = routes[0];
+  assert.equal((await mail.POST(post(body, "bob"))).status, 200);
+  now += 60_000;
+  assert.equal((await mail.POST(post(body, "alice"))).status, 200);
+
+  delete env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const misconfigured = await mail.POST(post(body));
+  assert.equal(misconfigured.status, 503);
+  assert.equal((await misconfigured.json()).error, "auth_not_configured");
+  delete env.NEXT_PUBLIC_SUPABASE_URL;
+  for (const [route, payload] of routes) {
+    assert.equal((await route.POST(post(payload))).status, 200);
+  }
+});
+
+test("M3: callback exchanges only a fresh matching bank state and consumes it on success", async () => {
+  const now = Date.UTC(2026, 11, 4, 12);
+  let cookie;
+  let calls = 0;
+  const load = sourceLoader({
+    "server-only": {},
+    "node:crypto": { sign: () => Buffer.from("signature") },
+    "./session": {
+      BANK_SESSION: "bank",
+      appUrl: () => "https://ember.example",
+      readSession: async () => cookie,
+      writeSession: async (_name, data) => { cookie = JSON.parse(JSON.stringify(data)); },
+    },
+    "@/lib/server/session": { appUrl: () => "https://ember.example" },
+  }, {
+    Buffer, URL, Date: class extends Date { static now() { return now; } },
+    process: { env: { ENABLEBANKING_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----" } },
+    fetch: async (url, req) => {
+      assert.match(url, /\/sessions$/);
+      assert.equal(JSON.parse(req.body).code, "bank-code");
+      calls++;
+      return Response.json({ session_id: "linked", accounts: [{ uid: "account" }] });
+    },
+  });
+  const { GET } = load("src/app/api/bank/callback/route.ts");
+  const callback = async (query) => new URL((await GET(new Request(
+    `https://ember.example/api/bank/callback?code=bank-code${query}`,
+  ))).headers.get("location")).searchParams;
+  const refused = "bank_link_not_authorized";
+  assert.equal((await callback("&state=expected")).get("error"), refused);
+  cookie = { state: "expected", linked: false, connectedAt: new Date(now - 900_000).toISOString() };
+  assert.equal((await callback("&state=expected")).get("error"), refused);
+  cookie.connectedAt = new Date(now).toISOString();
+  assert.equal((await callback("")).get("error"), refused);
+  assert.equal((await callback("&state=wrong")).get("error"), refused);
+  assert.equal(calls, 0);
+  assert.equal(cookie.state, "expected");
+  assert.equal((await callback("&state=expected")).get("connected"), "bank");
+  assert.equal(cookie.state, undefined);
+  assert.equal(cookie.sessionId, "linked");
+  assert.equal((await callback("&state=expected")).get("error"), refused);
+  assert.equal(calls, 1);
+});
+
+test("M7: event reminders cross midnight for future and just-past occurrences", () => {
+  const { dayNumber, planNotifications } = sourceLoader()("src/lib/server/reminders.ts");
+  const prefs = { eventReminders: true };
+  const events = [
+    { id: "early", date: "2027-01-01", start: 10, recurrence: "none", reminder: 30 },
+    { id: "weekly", date: "2026-12-25", start: 13 * 60, recurrence: "weekly", reminder: 1440 },
+    { id: "late", date: "2026-12-31", start: 1435, recurrence: "daily", reminder: 0 },
+  ];
+  const keys = (date, minutes) => Array.from(planNotifications({ events }, prefs, {
+    date, minutes, scalar: dayNumber(date) * 1440 + minutes,
+  }), ({ key }) => key);
+  assert.deepEqual(keys("2026-12-31", 779), []);
+  assert.deepEqual(keys("2026-12-31", 780), ["evtrem-weekly-2027-01-01"]);
+  assert.deepEqual(keys("2026-12-31", 1419), ["evtrem-weekly-2027-01-01"]);
+  assert.deepEqual(keys("2026-12-31", 1420), ["evtrem-early-2027-01-01", "evtrem-weekly-2027-01-01"]);
+  assert.deepEqual(keys("2027-01-01", 5), [
+    "evtrem-late-2026-12-31", "evtrem-early-2027-01-01", "evtrem-weekly-2027-01-01",
+  ]);
+  assert.ok(!keys("2027-01-01", 11).includes("evtrem-late-2026-12-31"));
+});
+
+test("M8: only undefined event reminders default to 30 minutes", () => {
+  const { dayNumber, planNotifications } = sourceLoader()("src/lib/server/reminders.ts");
+  const date = "2026-12-04";
+  const event = { date, start: 600, recurrence: "none" };
+  const events = [
+    { ...event, id: "none", reminder: null },
+    { ...event, id: "legacy" },
+    { ...event, id: "at-start", reminder: 0 },
+  ];
+  const keys = (minutes) => Array.from(planNotifications({ events }, { eventReminders: true }, {
+    date, minutes, scalar: dayNumber(date) * 1440 + minutes,
+  }), ({ key }) => key);
+  assert.deepEqual(keys(569), []);
+  assert.deepEqual(keys(570), [`evtrem-legacy-${date}`]);
+  assert.deepEqual(keys(600), [`evtrem-legacy-${date}`, `evtrem-at-start-${date}`]);
+});
+
+test("M9: the cron retries a failed device, keeps successes and removes expired subscriptions", async () => {
+  let devices = ["ok"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" }));
+  const sent = [];
+  const ledger = new Map();
+  let release;
+  const paused = new Promise((resolve) => { release = resolve; });
+  let begin;
+  const sending = new Promise((resolve) => { begin = resolve; });
+  const sb = {
+    rpc: async (name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) => {
+      assert.equal(name, "claim_push_delivery");
+      assert.equal(p_user_id, "u");
+      assert.equal(p_notification_key, "reminder");
+      if (ledger.has(p_delivery_key)) return { data: false };
+      ledger.set(p_delivery_key, { claim_id: p_claim_id, sent_at: null });
+      return { data: true };
+    },
+    from(table) {
+      let finish, key;
+      return {
+        select: () => table === "push_subscriptions" ? { data: devices } : {
+          in: async () => ({ data: [{ user_id: "u", data: {} }] }),
+        },
+        update(row) { finish = () => ledger.set(key, row); return this; },
+        delete() { finish = () => ledger.delete(key); return this; },
+        eq(column, value) {
+          if (table === "push_subscriptions" && column === "endpoint") {
+            devices = devices.filter((device) => device.endpoint !== value);
+            return {};
+          }
+          if (column === "key") key = value;
+          if (column === "claim_id") {
+            assert.equal(ledger.get(key)?.claim_id, value);
+            assert.equal(ledger.get(key).sent_at, null);
+            finish();
+            return {};
+          }
+          return this;
+        },
+        or: async () => ({}),
+      };
+    },
+  };
+  const { GET } = sourceLoader({
+    "@supabase/supabase-js": { createClient: () => sb },
+    "@/lib/server/reminders": { dayNumber: () => 0, planNotifications: () => [{ key: "reminder" }] },
+    "@/lib/server/push": { pushReady: () => true, sendPush: async ({ endpoint }) => {
+      sent.push(endpoint);
+      if (endpoint === "ok") { begin(); await paused; }
+      if (endpoint === "gone") return "gone";
+      if (endpoint === "retry" && sent.filter((value) => value === "retry").length === 1) return "failed";
+      return "sent";
+    } },
+  }, { process: { env: { ...supabaseEnv, CRON_SECRET: "secret", SUPABASE_SERVICE_ROLE_KEY: "service" } } })(
+    "src/app/api/cron/push/route.ts",
+  );
+  const run = async () => (await GET(new Request("https://ember.example/api/cron/push", {
+    headers: { Authorization: "Bearer secret" },
+  }))).json();
+  const first = run();
+  await sending;
+  assert.equal(ledger.size, 1);
+  assert.equal([...ledger.values()][0].sent_at, null);
+  assert.equal((await run()).sent, 0, "overlapping run skips the in-flight delivery");
+  release();
+  assert.equal((await first).sent, 1);
+  devices.push(...["retry", "gone"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" })));
+  assert.equal((await run()).sent, 0, "transient failure and cleanup do not count as deliveries");
+  assert.equal((await run()).sent, 1, "next run retries the failed device");
+  assert.equal((await run()).sent, 0, "recorded successes do not send again");
+  assert.deepEqual(sent, ["ok", "retry", "gone", "retry"]);
+  assert.deepEqual(devices.map(({ endpoint }) => endpoint), ["ok", "retry"]);
+  assert.ok([...ledger.values()].every(({ sent_at }) => sent_at));
+});
+
+test("M10: the Settings sync runner reports the bank hook's failure", async () => {
+  let runAll;
+  let syncStates;
+  const toasts = [];
+  let accountsOk = false;
+  const Button = Symbol("Button");
+  const jsx = (type, props) => {
+    if (type === Button) runAll = props.onClick;
+    return null;
+  };
+  const localStorage = storage();
+  const useApi = (url) => ({ data: { connected: url === "/api/bank/status" } });
+  const load = sourceLoader({
+    react: { useCallback: (fn) => fn, useEffect() {}, useState: (initial) => [
+      initial, (next) => {
+        if (initial && Object.keys(initial).length === 0 && typeof initial === "object") {
+          syncStates = typeof next === "function" ? next(syncStates) : next;
+        }
+      },
+    ] },
+    "react/jsx-runtime": { jsx, jsxs: jsx },
+    "framer-motion": { motion: { span: "span", ul: "ul" } },
+    "@/lib/motion": { DURATION: { fast: 0 } },
+    "@/components/ui/Button": { Button },
+    "@/components/ui/toast": { toast: (...args) => toasts.push(args) },
+    "@/hooks/useApi": { useApi },
+    "./useApi": { useApi },
+    "@/hooks/useCloudSync": { useCloudStatus: () => ({}) },
+    "@/lib/i18n": { useT: () => (key) => key, useLang: () => "en" },
+    "@/lib/dates": {},
+    "@/lib/store": {},
+  }, {
+    localStorage,
+    fetch: async (url) => url.endsWith("/accounts")
+      ? Response.json(accountsOk ? { accounts: [] } : { error: "bank unavailable" }, { status: accountsOk ? 200 : 502 })
+      : Response.json({ transactions: [], subscriptions: [], syncedAt: "now" }),
+  });
+  const { DataSync } = load("src/components/settings/DataSync.tsx");
+  DataSync();
+  await runAll();
+  assert.equal(syncStates.bank.state, "error");
+  assert.equal(syncStates.bank.detail, "bank unavailable");
+  assert.equal(localStorage.getItem("ember-sync-bank"), null);
+  assert.equal(toasts[0][1], "error");
+
+  accountsOk = true;
+  await runAll();
+  assert.equal(syncStates.bank.state, "done");
+  assert.ok(localStorage.getItem("ember-sync-bank"));
+  assert.equal(toasts[1][1], "success");
+});
