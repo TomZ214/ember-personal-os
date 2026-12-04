@@ -2,33 +2,42 @@
 
 Your entire life, organized in one calm, fast place. Ember is a local-first personal
 operating system: dashboard, calendar, tasks, notes, habits, goals, finance, mail,
-contacts, files and an encrypted vault — wrapped in a dark, ember-lit glass interface.
+nutrition, learning, training reports, a 3D pet cat, files and an encrypted vault —
+wrapped in a dark, ember-lit glass interface.
 
-It also connects to the real world: **Google Calendar (two-way), Gmail, Google
-Contacts, and your bank via PSD2 open banking** — see [SETUP.md](SETUP.md).
+It also connects to the real world: **Google Calendar (two-way), Gmail, iCloud Mail,
+and your bank via PSD2 open banking**, plus optional cloud sync and push
+notifications — see [SETUP.md](SETUP.md).
 
 ## Run it
 
 ```bash
 npm install
+cp .env.example .env.local   # optional: only needed for integrations, see SETUP.md
 npm run dev      # http://localhost:3000
 npm run build    # production build (all routes prerender statically)
 ```
 
-On first launch Ember seeds itself with realistic demo data so every screen feels
-alive. Restore or erase it any time under **Settings → Data**.
+Ember starts empty: there is no demo data. Everything you add stays on the device
+until you turn on cloud sync. **Settings → Data → Erase everything** wipes this
+device.
+
+## Checks
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and every push to `main` (Ubuntu, Node 20): `npm ci`, `npm test`, `npx tsc --noEmit`, `npx eslint .`, and `npx next build`. No secrets.
 
 ## The idea
 
-- **Local-first, private by default.** No account, no server, no tracking. Data lives
+- **Local-first, private by default.** No account needed, no tracking. Data lives
   in `localStorage`, files in IndexedDB, vault secrets in an AES-256-GCM blob whose
   key is derived from your master passphrase (PBKDF2, 310k iterations) and never
-  touches disk.
+  touches disk. Signing in (Supabase, optional) syncs everything between your devices;
+  the vault only ever leaves the device as ciphertext.
 - **Connected when you want it.** Add env vars ([SETUP.md](SETUP.md)) and the same UI
   runs against real services: Calendar merges and two-way syncs with Google (all
   calendars, colors, attendees, recurring events, drag & drop), Mail becomes a full
   Gmail client (labels, search, compose/reply/forward, attachments,
-  archive/trash/spam, AI summaries + smart replies), Contacts merge from Google, and
+  archive/trash/spam, AI summaries + smart replies) or reads iCloud Mail, and
   Finance shows live balances, auto-categorized transactions, detected subscriptions
   and cash-flow insights from your bank (PSD2 via Enable Banking — Sparkasse
   Heidelberg and 2,500+ EU banks). OAuth tokens are AES-256-GCM-encrypted in httpOnly cookies,
@@ -48,32 +57,39 @@ alive. Restore or erase it any time under **Settings → Data**.
 | `/` | Bento dashboard: agenda, focus timer, live weather (Open-Meteo), habits, tasks, goals, two-week activity pulse, productivity score |
 | `/tasks` | Kanban board with drag & drop + list view; priorities, tags, subtasks, due dates |
 | `/calendar` | Month / week / day / agenda views, natural-language quick add, recurring events, drag events between days |
-| `/mail` | Inbox with labels, search, quick summaries, compose, drafts, archive, starring |
+| `/weather` | Live forecast for your location (Open-Meteo) |
+| `/mail` | Gmail or iCloud inbox with labels, search, AI summaries + smart replies, compose, archive, starring |
 | `/notes` | Folders, markdown editor with live preview, pinning, full-text search |
+| `/berichtsheft` | Weekly training reports (Berichtsheft) |
+| `/lernen` | Learning packs for school: cheat sheet, spaced-repetition flashcards, quiz, mock exam (see [docs/LERNEN.md](docs/LERNEN.md)) |
+| `/nutrition` | Food log with calories and macros, AI estimate from a description |
 | `/habits` | Weekly targets, streaks, best runs, 18-week heatmaps |
 | `/goals` | Milestone checklists with progress rings and deadline countdowns |
+| `/pet` | A 3D cat that lives in its room and needs feeding |
 | `/finance` | Monthly income/expenses/net, 4-month chart, category donut, subscriptions |
 | `/vault` | AES-256 encrypted secrets with a passphrase gate and password generator |
 | `/files` | Drag-&-drop upload into IndexedDB, image previews, download, delete |
-| `/contacts` | Groups, birthdays with upcoming-birthday chips |
-| `/settings` | Profile, weather location (geolocation supported), focus durations, data reset |
+| `/settings` | Profile, weather location, focus durations, connections (Google, iCloud, bank, cloud sync, push, family link), data reset |
+| `/add/<token>` | Family quick-add: a shared link where family members send you tasks |
 
 ## Stack
 
 Next.js 16 (App Router) · TypeScript · Tailwind CSS v4 · Framer Motion · Zustand
-(persisted) · date-fns · Lucide icons · Web Crypto · IndexedDB.
+(persisted) · date-fns · Lucide icons · Web Crypto · IndexedDB · three.js
+(react-three-fiber) for the cat · optional Supabase (auth + sync) · Tauri desktop shell.
 
 Charts are hand-rolled SVG/DOM animated with springs — no chart library needed.
-There is deliberately **no database or auth layer**: the product is local-first, so
-Prisma/Supabase/NextAuth would add credentials and moving parts without adding value.
+The app needs **no database to run**: it is local-first. Supabase is optional and only
+adds sign-in, sync between devices, the family link and push reminders.
 
 ## Architecture
 
 ```
 src/
   app/            one folder per module (client components — state is local)
-    api/          route handlers: google/* (OAuth, calendar, gmail, contacts),
-                  bank/* (PSD2 flow, accounts, transactions), ai (Claude)
+    api/          route handlers: google/* (OAuth, calendar, gmail), icloud/* (mail),
+                  bank/* (PSD2 flow, accounts, transactions), ai/* (Claude or
+                  OpenAI: mail, briefing, nutrition), push/test, cron/push
   components/
     shell/        TopBar, Dock, MobileTabs, CommandPalette, Shell
     ui/           Button, Modal, inputs, toast, badges, rings, empty states
@@ -85,7 +101,6 @@ src/
     useIntegrations.ts  connection status, merged calendar source, gmail, bank
   lib/
     store.ts      zustand store (single source of truth, persisted)
-    seed.ts       first-run demo data
     nlp.ts        natural-language event parser (en + de)
     crypto.ts     vault encryption (client-side, Web Crypto)
     markdown.ts   dependency-free markdown renderer

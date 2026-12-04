@@ -1,16 +1,17 @@
 # Ember — Integration Setup
 
 Ember works fully offline out of the box. This guide wires up the real
-integrations: **Google** (Calendar, Gmail, Contacts), **your bank** (PSD2 via
-Enable Banking — Sparkasse Heidelberg supported), and optional **Claude AI**
-mail features.
+integrations: **Google** (Calendar, Gmail), **your bank** (PSD2 via
+Enable Banking — Sparkasse Heidelberg supported), optional **AI** features,
+**cloud sync** and **push notifications**. iCloud Mail needs no setup here: you
+connect it in the app with an app-specific password.
 
 Everything is configured through environment variables — no credentials ever
 live in code. Tokens are encrypted (AES-256-GCM) into httpOnly cookies and are
 refreshed automatically; nothing secret is readable from the browser.
 
 ```bash
-cp .env.example .env.local     # then fill it in, step by step below
+cp .env.example .env.local     # every variable, empty; fill in what you need below
 npm run dev
 ```
 
@@ -38,21 +39,19 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 
 ---
 
-## 2. Google — Calendar, Gmail, Contacts
+## 2. Google — Calendar, Gmail
 
 **What you get:** two-way calendar sync (all calendars, colors, attendees,
 recurring events, drag & drop), a full Gmail client (labels, search, compose,
-reply, forward, attachments, archive/trash/spam/star), and your Google
-contacts merged into the Contacts page.
+reply, forward, attachments, archive/trash/spam/star).
 
 ### Create the OAuth client
 
 1. Go to [console.cloud.google.com](https://console.cloud.google.com) and
    create a project (e.g. "Ember").
-2. **APIs & Services → Library** — enable these three APIs:
+2. **APIs & Services → Library** — enable these two APIs:
    - **Google Calendar API**
    - **Gmail API**
-   - **People API**
 3. **APIs & Services → OAuth consent screen**:
    - User type: **External**, then fill in app name + your email.
    - Add yourself under **Test users** (while the app is in "Testing" mode,
@@ -83,7 +82,6 @@ the consent screen. Ember requests these scopes:
 |---|---|
 | `calendar` | Read + write events across all your calendars |
 | `gmail.modify` | Read, send, label, archive, trash (no permanent delete scope) |
-| `contacts.readonly` | Show your contacts (read-only) |
 | `openid email profile` | Display which account is connected |
 
 Access tokens auto-refresh server-side. If Google ever revokes the refresh
@@ -173,7 +171,7 @@ Connections page.
 
 ---
 
-## 4. AI (optional) — mail summaries & smart replies
+## 4. AI (optional) — mail, daily briefing, nutrition
 
 Works with **either** provider — Ember uses whichever key is present
 (Anthropic wins if both are set):
@@ -189,16 +187,21 @@ OPENAI_API_KEY=sk-proj-...
 into this file or any other committed file.
 
 With a key present, mail gets a **Summarize with AI** button and the reply
-composer offers three **Smart replies**. Without one, those affordances simply
-don't appear. Calls run server-side; the key is never sent to the browser.
+composer offers three **Smart replies**, the dashboard can write a short daily
+briefing, and Nutrition can estimate a meal from a description. Without a key,
+those affordances simply don't appear. Calls run server-side; the key is never
+sent to the browser. On a hosted (production) build the AI routes also need
+cloud sync (§4b) plus `SUPABASE_SERVICE_ROLE_KEY`: they answer only signed-in
+users, at most 10 requests per minute each. Only `npm run dev` leaves them open
+without Supabase.
 
 ---
 
 ## 4b. Cloud sync (optional) — your data on every device, live
 
 Without this, Ember keeps all data on the current device. With it, your
-tasks, events, notes, habits, goals, finance entries, contacts and settings
-sync in **realtime** between every device you sign in on (the vault syncs too,
+tasks, events, notes, habits, goals, finance entries, learning progress and
+settings sync in **realtime** between every device you sign in on (the vault syncs too,
 but only as its encrypted ciphertext — the cloud never sees your secrets;
 OAuth/bank tokens never leave the device at all).
 
@@ -212,6 +215,11 @@ OAuth/bank tokens never leave the device at all).
    **Already set up and updating?** Run each file in
    [`supabase/upgrades/`](supabase/upgrades) you haven't run yet, oldest
    first, before deploying the new version. Each is safe to run twice.
+
+   **AI with Supabase sign-in.** Before deploying the global AI rate limit,
+   run [the AI rate limit upgrade](supabase/upgrades/2026-12-ai-rate-limits.sql)
+   on existing databases and set `SUPABASE_SERVICE_ROLE_KEY` in the server
+   environment (Netlify and `.env.local` for local development).
 3. **Project Settings → API** → copy two values into `.env.local`:
 
    ```
@@ -268,7 +276,10 @@ is due.
 > receive push. Add Ember to the home screen first, then open it from there.
 
 1. Run [`supabase/family.sql`](supabase/family.sql) if you haven't (it also
-   creates the `push_subscriptions` and `push_log` tables).
+   creates the `push_subscriptions` and `push_log` tables). Already set up?
+   Run [`supabase/upgrades/2026-12-push-dedupe.sql`](supabase/upgrades/2026-12-push-dedupe.sql)
+   once **before** deploying this version (safe to run twice, and the older
+   app version keeps working with it).
 2. Generate a key pair once:
 
    ```bash
@@ -298,9 +309,11 @@ is due.
 **How the schedule runs:** `netlify/functions/push-cron.mts` fires every 2
 minutes and calls `/api/cron/push`, which works out — in *your* timezone — what
 is worth a ping. Reminders use catch-up matching (they fire on the first run at
-or after the reminder moment, up to 15 min past due), so a skipped run never
-loses one. A send-once ledger (`push_log`) makes sure a retried run can never
-notify you twice. Locally there is no scheduler; you can trigger a run by hand:
+or after the reminder moment, up to 15 min past due), so a later run can catch
+up. The ledger (`push_log`) reserves each occurrence per subscription before
+sending. A confirmed rejection can be retried. If the delivery outcome is
+unclear after a timeout or crash, the reservation stays in place to prevent a
+duplicate. For a manual local run, use the following command.
 
 ```bash
 curl -H "authorization: Bearer $CRON_SECRET" http://localhost:3000/api/cron/push
@@ -336,7 +349,12 @@ keys as `.env.local`, but:
 | `ENABLEBANKING_APP_ID` | same as local |
 | `ENABLEBANKING_PRIVATE_KEY` | **new** — the key as one base64 line (there's no file on Netlify). Generate it locally:<br>`node -e "console.log(require('fs').readFileSync('enablebanking_private.pem','base64'))"` and paste the output. |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` | same as local (optional — cloud sync) |
-| `ANTHROPIC_API_KEY` | same as local (optional) |
+| `SUPABASE_SERVICE_ROLE_KEY` | same as local (needed for AI and push reminders; server only, secret) |
+| `NEXT_PUBLIC_VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | same as local (optional — push) |
+| `CRON_SECRET` | same as local (optional — push; protects the scheduled endpoint) |
+| `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | same as local (optional — AI) |
+
+Netlify sets `URL` and `COMMIT_REF` itself; you don't add those.
 
 Redeploy after adding them (Netlify → Deploys → Trigger deploy).
 

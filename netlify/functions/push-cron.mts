@@ -1,6 +1,6 @@
 /**
  * Netlify's scheduler can't call a Next.js route directly, so this thin
- * function does — every 15 minutes. All the logic lives in /api/cron/push;
+ * function does — every 2 minutes. All the logic lives in /api/cron/push;
  * this only carries the shared secret so the endpoint can't be triggered
  * by anyone else.
  */

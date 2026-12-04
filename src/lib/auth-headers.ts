@@ -22,6 +22,8 @@ export function aiErrorText(body: { error?: unknown } | null | undefined, t: Tra
       return t("ai.rateLimited");
     case "auth_not_configured":
       return t("ai.notConfigured");
+    case "rate_limit_unavailable":
+      return t("ai.unavailable");
     default:
       return typeof body?.error === "string" && body.error ? body.error : fallback;
   }

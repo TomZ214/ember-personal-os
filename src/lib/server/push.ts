@@ -34,11 +34,14 @@ function configure() {
  * Deliver one notification.
  * Returns "gone" when the subscription is dead (browser uninstalled / cleared),
  * so the caller can prune it instead of retrying forever.
+ * Returns "unknown" when the request may have been accepted without a response.
  */
+const NOT_CONNECTED = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH"]);
+
 export async function sendPush(
   target: PushTarget,
   payload: PushPayload,
-): Promise<"sent" | "gone" | "failed"> {
+): Promise<"sent" | "gone" | "failed" | "unknown"> {
   if (typeof target.endpoint !== "string" || !URL.canParse(target.endpoint)) return "failed";
   const endpoint = new URL(target.endpoint);
   if (endpoint.protocol !== "https:" || endpoint.port ||
@@ -52,6 +55,12 @@ export async function sendPush(
 
   try {
     configure();
+  } catch {
+    console.error("[push] could not configure VAPID");
+    return "failed";
+  }
+
+  try {
     await webpush.sendNotification(
       { endpoint: endpoint.href, keys: { p256dh: target.p256dh, auth: target.auth } },
       JSON.stringify(payload),
@@ -59,9 +68,15 @@ export async function sendPush(
     );
     return "sent";
   } catch (e) {
-    const status = (e as { statusCode?: number }).statusCode;
+    const { statusCode: status, code } = (e ?? {}) as { statusCode?: number; code?: string };
     if (status === 404 || status === 410) return "gone";
-    console.error("[push] send failed", status);
-    return "failed";
+    console.error("[push] send failed", status ?? code);
+    if (status !== undefined) return "failed";
+    // The connection never reached the push service, so nothing was delivered
+    // and a later run may retry. Anything else (timeout, reset) is unclear.
+    if (code && NOT_CONNECTED.has(code)) return "failed";
+    // makes a reminder that was skipped on purpose visible in the logs
+    console.error("[push] outcome unknown, keeping claim", code ?? "no code");
+    return "unknown";
   }
 }
