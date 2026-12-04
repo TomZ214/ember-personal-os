@@ -67,18 +67,24 @@ function parseWhen(input: string): When | null {
     });
   }
 
-  // explicit date 24.12. / 24.12.2026
+  // explicit date 24.12. / 24.12.2026 / "am 24.12". Without a year, "10.05" with no
+  // closing dot is a time (10:05) unless "am"/"on" in front says it is a date;
+  // "um"/"at" in front or "uhr" after always make it a time.
   if (!matchedDate) {
-    for (const m of text.matchAll(/\s(\d{1,2})\.(\d{1,2})(?:\.(\d{4})?)?(?=\s)/g)) {
-      const [day, month] = [Number(m[1]), Number(m[2]) - 1];
-      const year = m[3] ? Number(m[3]) : date.getFullYear();
+    for (const m of text.matchAll(/\s(?:(at|um|am|on)\s+)?(\d{1,2})\.(\d{1,2})(\.(\d{4})?)?(?=\s)/gi)) {
+      const [, prefix, dayText, monthText, closingDot, yearText] = m;
+      const timePrefix = prefix && /^(at|um)$/i.test(prefix) ? prefix : undefined;
+      if (!yearText && (timePrefix || /^\s+uhr(?=\s)/i.test(text.slice(m.index + m[0].length)))) continue;
+      if (!closingDot && !prefix) continue;
+      const [day, month] = [Number(dayText), Number(monthText) - 1];
+      const year = yearText ? Number(yearText) : date.getFullYear();
       const d = new Date(year, month, day);
       if (d.getMonth() !== month || d.getDate() !== day) continue;
-      if (!m[3] && d < date) d.setFullYear(year + 1);
+      if (!yearText && d < date) d.setFullYear(year + 1);
       if (d.getMonth() !== month || d.getDate() !== day) continue;
       date = d;
       matchedDate = true;
-      text = text.replace(m[0], " ");
+      text = text.slice(0, m.index) + (timePrefix ? ` ${timePrefix} ` : " ") + text.slice(m.index + m[0].length);
       break;
     }
   }
@@ -91,15 +97,22 @@ function parseWhen(input: string): When | null {
   // time: "14:30", "14.30 uhr", "2pm", "2:30pm", "at 9"
   let start = 9 * 60;
   let matchedTime = false;
-  matchedTime = consume(/\s(\d{1,2})[:.](\d{2})\s?(am|pm|uhr)?\s/i, (m) => {
-    let h = parseInt(m[1]);
-    const ap = m[3]?.toLowerCase();
+  for (const m of text.matchAll(/\s(?:(at|um)\s+)?(\d{1,2})[:.](\d{2})(\.)?(?:\s*(am|pm|uhr))?(?=\s)/gi)) {
+    const [, prefix, hour, minute, trailingDot, suffix] = m;
+    const ap = suffix?.toLowerCase();
+    if (trailingDot && !prefix && ap !== "uhr") continue;
+    let h = Number(hour);
+    const min = Number(minute);
+    if (h > 23 || min > 59) continue;
     if (ap === "pm" && h < 12) h += 12;
     if (ap === "am" && h === 12) h = 0;
-    start = h * 60 + parseInt(m[2]);
-  }) || matchedTime;
+    start = h * 60 + min;
+    matchedTime = true;
+    text = text.slice(0, m.index) + " " + text.slice(m.index + m[0].length);
+    break;
+  }
   if (!matchedTime) {
-    matchedTime = consume(/\s(\d{1,2})\s?(am|pm|uhr)\s/i, (m) => {
+    matchedTime = consume(/\s([01]?\d|2[0-3])\s?(am|pm|uhr)\s/i, (m) => {
       let h = parseInt(m[1]);
       const ap = m[2].toLowerCase();
       if (ap === "pm" && h < 12) h += 12;
@@ -108,7 +121,7 @@ function parseWhen(input: string): When | null {
     }) || matchedTime;
   }
   if (!matchedTime) {
-    matchedTime = consume(/\s(?:at|um)\s(\d{1,2})\s/i, (m) => { start = parseInt(m[1]) * 60; }) || matchedTime;
+    matchedTime = consume(/\s(?:at|um)\s+([01]?\d|2[0-3])\s/i, (m) => { start = parseInt(m[1]) * 60; }) || matchedTime;
   }
 
   const title = text.replace(/\s+/g, " ").trim().replace(/^(at|um)\s/i, "");
