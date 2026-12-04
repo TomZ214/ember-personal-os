@@ -2,6 +2,10 @@ name: Desktop release
 
 # Build + publish the EmberOS desktop app whenever a version tag is pushed.
 #   git tag v0.1.1 && git push origin v0.1.1
+# A manual run (workflow_dispatch) is a dry run: it builds the same installers
+# and latest.json but uploads them to a DRAFT release "desktop-test-<run>".
+# Drafts are invisible to installed apps (the updater only reads the latest
+# published release) and create no git tag until someone publishes them.
 # The Netlify web deploy is completely separate and unaffected by this workflow.
 on:
   push:
@@ -55,16 +59,16 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # tauri-action finds src-tauri/tauri.conf.json automatically.
-          tagName: ${{ github.ref_name }}
-          releaseName: "EmberOS ${{ github.ref_name }}"
+          tagName: ${{ github.event_name == 'workflow_dispatch' && format('desktop-test-{0}', github.run_number) || github.ref_name }}
+          releaseName: ${{ github.event_name == 'workflow_dispatch' && format('EmberOS test build {0}', github.run_number) || format('EmberOS {0}', github.ref_name) }}
           releaseBody: |
             EmberOS desktop — automatic update.
 
             Installed EmberOS apps update themselves in the background; you'll
             get a one-click "Restart & update" prompt. Fresh installs: download
             the `.exe` (NSIS) or `.msi` below.
-          releaseDraft: false
-          prerelease: false
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' }}
           # Produces the NSIS + MSI installers and the signed `latest.json`
           # updater manifest that the app polls.
           args: ""
