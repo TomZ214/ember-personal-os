@@ -189,6 +189,11 @@ export class Room {
         o.updateMatrix();
         this.kibble.setMatrixAt(i, o.matrix);
       }
+      // the bounds for culling are worked out once, from the instances shown
+      // at that moment: take them from the full bowl, then empty it. (Worked
+      // out from an empty bowl, the kibble was culled for good: the bowl
+      // looked empty while it was full.)
+      this.kibble.computeBoundingSphere();
       this.kibble.count = 0;
       bowl.add(this.kibble);
       this.group.add(bowl);
