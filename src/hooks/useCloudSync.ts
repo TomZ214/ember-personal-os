@@ -149,7 +149,7 @@ async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> 
 
       const stored = await storage.getItem(name);
       const ids = batch.map((t) => t.id);
-      if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) return;
+      if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) break;
       await acknowledgeInboxTasks(uid, ids, isCurrent);
       if (!isCurrent()) return;
       const confirmed = new Set(ids);

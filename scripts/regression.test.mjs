@@ -53,7 +53,7 @@ function sourceLoader(mocks = {}, globals = {}) {
   return (file) => load(path.join(root, file));
 }
 
-function syncFixture({ family = true, localStorage = storage(), inbox = family ? [{ id: "family-task", title: "Family task" }] : [] } = {}) {
+function syncFixture({ family = true, localStorage = storage(), inbox = family ? [{ id: "family-task", title: "Family task" }] : [], toast = () => {} } = {}) {
   let effect, auth;
   let session = { user: { id: "user", email: "test@example.com" } };
   let pulls = 0, claims = 0, pushes = 0;
@@ -92,7 +92,7 @@ function syncFixture({ family = true, localStorage = storage(), inbox = family ?
       }),
     },
     "@/lib/push": { refreshPushSubscription: async () => {} },
-    "@/components/ui/toast": { toast() {} },
+    "@/components/ui/toast": { toast },
   };
   const load = sourceLoader(mocks, {
     localStorage,
@@ -3224,4 +3224,45 @@ test("iCloud composes drafts and sends mail with the account address and surface
   const rejectedSend = await POST(post({ input }));
   assert.equal(rejectedSend.status, 502);
   assert.match((await rejectedSend.json()).error, /iCloud SMTP rejected the message:.*message rejected/);
+});
+
+// Review: AM/PM suffixes and import notifications after a partial inbox drain.
+test("quick-add recognizes attached AM/PM before trailing title words", () => {
+  const { parseQuickTask } = sourceLoader()("src/lib/nlp.ts");
+  for (const [input, time, title] of [
+    ["Call 10am with Bob", "10:00", "Call with Bob"],
+    ["Standup 9:30am daily", "09:30", "Standup daily"],
+    ["Call 9.30 am Bahnhof", "09:30", "Call am Bahnhof"],
+    ["Gym 7 am", "07:00", "Gym"],
+    ["Gym 7pm daily", "19:00", "Gym daily"],
+    ["Gym 7 pm daily", "19:00", "Gym daily"],
+  ]) {
+    const task = parseQuickTask(input);
+    assert.equal(task?.time, time, input);
+    assert.equal(task?.title, title, input);
+  }
+});
+
+test("family inbox reports the confirmed batch when a later receipt is missing", async (t) => {
+  const inbox = Array.from({ length: 201 }, (_, i) => ({ id: "family-" + i, title: "Task " + i }));
+  const toasts = [];
+  const f = syncFixture({ inbox, toast: (message) => toasts.push(message) });
+  const { storage: persistedStorage } = f.useEmber.persist.getOptions();
+  f.useEmber.persist.setOptions({
+    storage: {
+      ...persistedStorage,
+      getItem(name) {
+        const stored = persistedStorage.getItem(name);
+        if (stored && f.acknowledgements.length) {
+          delete stored.state.importedInboxIds[inbox.at(-1).id];
+        }
+        return stored;
+      },
+    },
+  });
+
+  t.after(f.setup());
+  await f.run(0);
+  assert.deepEqual(f.acknowledgements.map((ids) => ids.length), [200]);
+  assert.deepEqual(toasts, ["200 neue Aufgaben von der Familie"]);
 });

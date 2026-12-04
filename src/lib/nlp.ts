@@ -97,10 +97,10 @@ function parseWhen(input: string): When | null {
   // time: "14:30", "14.30 uhr", "2pm", "2:30pm", "at 9"
   let start = 9 * 60;
   let matchedTime = false;
-  for (const m of text.matchAll(/\s(?:(at|um|am|on)\s+)?(\d{1,2})[:.](\d{2})(\.)?(?:\s*(am(?=\s*$)|pm|uhr))?(?=\s)/gi)) {
-    const [, prefix, hour, minute, trailingDot, suffix] = m;
-    const ap = suffix?.toLowerCase();
-    if (trailingDot && !/^(at|um)$/i.test(prefix ?? "") && ap !== "uhr") continue;
+  for (const m of text.matchAll(/\s(?:(at|um|am|on)\s+)?(\d{1,2})[:.](\d{2})(\.)?(?:(am|pm)|\s+(am(?=\s*$)|pm)|\s*(uhr))?(?=\s)/gi)) {
+    const [, prefix, hour, minute, trailingDot, attached, spaced, uhr] = m;
+    const ap = (attached ?? spaced)?.toLowerCase();
+    if (trailingDot && !/^(at|um)$/i.test(prefix ?? "") && !uhr) continue;
     let h = Number(hour);
     const min = Number(minute);
     if (h > 23 || min > 59) continue;
@@ -112,9 +112,10 @@ function parseWhen(input: string): When | null {
     break;
   }
   if (!matchedTime) {
-    matchedTime = consume(/\s(?:(?:at|um|am|on)\s+)?([01]?\d|2[0-3])\s*(am(?=\s*$)|pm|uhr)\s/i, (m) => {
-      let h = parseInt(m[1]);
-      const ap = m[2].toLowerCase();
+    matchedTime = consume(/\s(?:(?:at|um|am|on)\s+)?([01]?\d|2[0-3])(?:(am|pm)|\s+(am(?=\s*$)|pm)|\s*uhr)\s/i, (m) => {
+      const [, hour, attached, spaced] = m;
+      let h = parseInt(hour);
+      const ap = (attached ?? spaced)?.toLowerCase();
       if (ap === "pm" && h < 12) h += 12;
       if (ap === "am" && h === 12) h = 0;
       start = h * 60;
