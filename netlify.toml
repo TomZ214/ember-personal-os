@@ -2,6 +2,12 @@
   command = "npm run build"
   publish = ".next"
 
+# Pin the Node major so a Netlify default change cannot surprise the build.
+# 22 because @supabase/supabase-js and camera-controls require it (web-push 4
+# needs >= 16, Next.js 16 >= 20.9); CI and the desktop build use the same.
+[build.environment]
+  NODE_VERSION = "22"
+
 # scheduled function lives in netlify/functions/push-cron.mts and declares its
 # own cron expression; nothing else to configure here
 [functions]
