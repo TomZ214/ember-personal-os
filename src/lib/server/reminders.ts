@@ -13,6 +13,7 @@ import { REMINDER_OPTIONS, type EventItem, type NotificationSettings, type Task 
 export const ALLDAY_MIN = 9 * 60; // all-day items anchor to 09:00 local
 export const GRACE_MIN = 15;      // still fire up to 15 min past the due moment
 const MAX_REMINDER_MIN = Math.max(...REMINDER_OPTIONS.map(({ value }) => value));
+const DAY_MS = 86_400_000;
 
 export interface PushPlanItem {
   key: string;
@@ -23,7 +24,10 @@ export interface PushPlanItem {
 }
 
 export function dayNumber(dateStr: string): number {
-  return Math.floor(Date.parse(`${dateStr}T00:00:00Z`) / 86_400_000);
+  const parts = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(dateStr);
+  if (!parts) return NaN;
+  const [, year, month, day] = parts;
+  return Date.parse(`${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}T00:00:00Z`) / DAY_MS;
 }
 
 export function parseHM(hm?: string | null): number | null {
@@ -45,14 +49,11 @@ export function fmtOffset(min: number): string {
   return `in ${Math.round(min / 1440)} d`;
 }
 
-function occursOn(ev: EventItem, key: string): boolean {
-  if (ev.date === key) return true;
-  if (ev.recurrence === "none") return false;
-  const first = new Date(`${ev.date}T00:00:00Z`);
-  const day = new Date(`${key}T00:00:00Z`);
-  if (day < first) return false;
-  if (ev.recurrence === "daily") return true;
-  return first.getUTCDay() === day.getUTCDay();
+function occursOn(ev: EventItem, day: number): boolean {
+  const first = dayNumber(ev.date);
+  if (day === first) return true;
+  return day > first && ev.recurrence !== "none"
+    && (ev.recurrence === "daily" || (day - first) % 7 === 0);
 }
 
 export interface NowInfo {
@@ -68,12 +69,15 @@ export function planNotifications(
   now: NowInfo,
 ): PushPlanItem[] {
   const out: PushPlanItem[] = [];
-  const openTasks = (state.tasks ?? []).filter((t) => t.status !== "done" && t.due);
+  const openTasks = (state.tasks ?? []).flatMap((task) => (
+    task.status !== "done" && task.due ? [{ task, day: dayNumber(task.due) }] : []
+  ));
 
   // daily digest — only if there's actually something to report
   if (prefs.digest && Math.floor(now.minutes / 60) === prefs.digestHour) {
-    const overdue = openTasks.filter((t) => t.due! < now.date).length;
-    const dueToday = openTasks.filter((t) => t.due === now.date).length;
+    const today = dayNumber(now.date);
+    const overdue = openTasks.filter(({ day }) => day < today).length;
+    const dueToday = openTasks.filter(({ day }) => day === today).length;
     if (overdue + dueToday > 0) {
       const bits = [
         overdue > 0 ? `${overdue} overdue` : null,
@@ -91,14 +95,16 @@ export function planNotifications(
 
   // per-task reminders — honor each task's own offset
   if (prefs.taskReminders) {
-    for (const t of openTasks) {
+    for (const { task: t, day } of openTasks) {
       if (t.reminder === null || t.reminder === undefined) continue;
       const dueMin = parseHM(t.time) ?? ALLDAY_MIN;
-      const dueScalar = dayNumber(t.due!) * 1440 + dueMin;
+      const dueScalar = day * 1440 + dueMin;
       if (!shouldFire(now.scalar, dueScalar, t.reminder)) continue;
       const when = t.time ? `at ${t.time}` : "today";
       out.push({
-        key: `taskrem-${t.id}-${t.due}`,
+        // Calendar date identifies the occurrence. The local time and offset
+        // control when it becomes due, so edits keep the existing ledger key.
+        key: `taskrem-${t.id}-${new Date(day * DAY_MS).toISOString().slice(0, 10)}`,
         title: "✅ Task reminder",
         body: t.reminder > 0 ? `${t.title} — due ${when} (${fmtOffset(t.reminder)})` : `${t.title} — due ${when}`,
         url: "/tasks",
@@ -112,9 +118,9 @@ export function planNotifications(
     const firstDay = Math.floor((now.scalar - GRACE_MIN) / 1440);
     const lastDay = Math.floor((now.scalar + MAX_REMINDER_MIN) / 1440);
     for (let day = firstDay; day <= lastDay; day++) {
-      const date = new Date(day * 86_400_000).toISOString().slice(0, 10);
+      const date = new Date(day * DAY_MS).toISOString().slice(0, 10);
       for (const ev of state.events ?? []) {
-        if (ev.reminder === null || !occursOn(ev, date)) continue;
+        if (ev.reminder === null || !occursOn(ev, day)) continue;
         const offset = ev.reminder === undefined ? 30 : ev.reminder;
         const dueScalar = day * 1440 + ev.start;
         if (!shouldFire(now.scalar, dueScalar, offset)) continue;

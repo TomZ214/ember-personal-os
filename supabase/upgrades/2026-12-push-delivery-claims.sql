@@ -3,7 +3,8 @@
 -- failed delivery is retried instead of lost. Run it once in the SQL Editor
 -- BEFORE deploying the version that needs it (the push cron calls
 -- claim_push_delivery). Safe to run again. Fresh installs get this from
--- schema.sql already.
+-- schema.sql already. Superseded by 2026-12-push-dedupe.sql; applying this
+-- historical upgrade alone would restore expiring claims.
 
 alter table public.push_log alter column sent_at drop not null;
 alter table public.push_log add column if not exists claim_id uuid;
