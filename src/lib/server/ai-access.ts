@@ -1,55 +1,67 @@
 import "server-only";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { supabaseAuthMode, verifiedSupabaseSession } from "./supabase-auth";
 
 const LIMIT = 10;
 const WINDOW_SECONDS = 60;
 
+// One service client per server instance, rebuilt only if the env changes.
+let limiter: { url: string; key: string; client: SupabaseClient } | null = null;
+function limiterClient(url: string, key: string): SupabaseClient {
+  if (limiter?.url !== url || limiter.key !== key) {
+    limiter = { url, key, client: createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } }) };
+  }
+  return limiter.client;
+}
+
+const notConfigured = () => NextResponse.json(
+  { error: "auth_not_configured", message: "AI sign-in is not configured on the server." },
+  { status: 503 },
+);
+
 export async function checkAiAccess(req: Request): Promise<Response | null> {
   const mode = supabaseAuthMode();
   if (mode === "disabled") return null;
-  if (mode === "misconfigured") {
-    return NextResponse.json(
-      { error: "auth_not_configured", message: "AI sign-in is not configured on the server." },
-      { status: 503 },
-    );
-  }
+  if (mode === "misconfigured") return notConfigured();
 
   const session = await verifiedSupabaseSession(req);
   if (!session) {
     return NextResponse.json({ error: "unauthorized", message: "Sign in to use AI." }, { status: 401 });
   }
 
+  // Without the service key the global limit cannot run at all. That is a
+  // lasting setup error, not a brief outage, so say so (and stay closed).
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (key) {
-    try {
-      const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, key, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-      const { data, error } = await sb.rpc("consume_ai_request", {
+  if (!key) {
+    console.error("[ai] SUPABASE_SERVICE_ROLE_KEY is missing; the AI rate limit cannot run");
+    return notConfigured();
+  }
+
+  try {
+    const { data, error } = await limiterClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, key)
+      .rpc("consume_ai_request", {
         p_user: session.user.id,
         p_limit: LIMIT,
         p_window_seconds: WINDOW_SECONDS,
-      }).single<{ allowed: boolean; window_end: string }>();
-      if (!error && data) {
-        const windowEnd = Date.parse(data.window_end);
-        if (Number.isFinite(windowEnd)) {
-          if (data.allowed === true) return null;
-          if (data.allowed === false) {
-            return NextResponse.json(
-              { error: "rate_limited", message: "Too many AI requests. Try again shortly." },
-              {
-                status: 429,
-                headers: { "Retry-After": String(Math.max(1, Math.ceil((windowEnd - Date.now()) / 1000))) },
-              },
-            );
-          }
-        }
-      }
-    } catch {
-      // A client or transport failure uses the same response as an RPC error.
+      })
+      .single<{ allowed: boolean; window_end: string }>();
+    const windowEnd = data ? Date.parse(data.window_end) : NaN;
+    if (error || !data || !Number.isFinite(windowEnd) || typeof data.allowed !== "boolean") {
+      console.error("[ai] rate limit check failed:", error?.message ?? "unexpected response");
+    } else if (data.allowed) {
+      return null;
+    } else {
+      return NextResponse.json(
+        { error: "rate_limited", message: "Too many AI requests. Try again shortly." },
+        {
+          status: 429,
+          headers: { "Retry-After": String(Math.max(1, Math.ceil((windowEnd - Date.now()) / 1000))) },
+        },
+      );
     }
+  } catch (e) {
+    console.error("[ai] rate limit check failed:", e instanceof Error ? e.message : String(e));
   }
 
   // Fail closed: a per-instance fallback would let requests bypass the global quota.

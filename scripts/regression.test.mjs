@@ -2376,7 +2376,9 @@ test("AI rate limiter allows ten requests and returns 429 with Retry-After on th
   assert.equal((await denied.json()).error, "rate_limited");
 });
 
-test("fresh AI access modules share the database quota", async () => {
+test("AI access keeps no per-instance counter: two fresh modules count against the same database quota", async () => {
+  const source = readFileSync(path.join(root, "src/lib/server/ai-access.ts"), "utf8");
+  assert.doesNotMatch(source, /new Map|count\+\+|\.count\s*[+>]/, "no module-level request counter");
   const { load, req } = aiRateLimitFixture();
   const first = load();
   const second = load();
@@ -2421,4 +2423,15 @@ test("AI clients explain an unavailable rate limiter in plain words", () => {
   assert.equal(aiErrorText({ error: "rate_limited" }, t, "fallback"), "t:ai.rateLimited");
   const i18n = readFileSync(path.join(root, "src/lib/i18n.ts"), "utf8");
   assert.equal(i18n.match(/"ai\.unavailable":/g)?.length, 2, "English and German text");
+});
+
+test("AI access with Supabase but without the service key reports a setup error, not a brief outage", async () => {
+  const { load, req } = aiRateLimitFixture();
+  const check = load(() => { throw new Error("must not call the limiter without a key"); }, {
+    NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: "anon-key",
+  });
+  const denied = await check(req);
+  assert.equal(denied.status, 503);
+  assert.equal((await denied.json()).error, "auth_not_configured");
 });
