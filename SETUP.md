@@ -214,7 +214,8 @@ OAuth/bank tokens never leave the device at all).
 
    **Already set up and updating?** Run each file in
    [`supabase/upgrades/`](supabase/upgrades) you haven't run yet, oldest
-   first, before deploying the new version. Each is safe to run twice.
+   first by date, before deploying the new version. Each can run again
+   without harm, and files from the same month work in any order.
 
    **AI with Supabase sign-in.** Before deploying the global AI rate limit,
    run [the AI rate limit upgrade](supabase/upgrades/2026-12-ai-rate-limits.sql)

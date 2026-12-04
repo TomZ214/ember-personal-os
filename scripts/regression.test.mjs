@@ -2937,3 +2937,22 @@ test("Dependabot watches npm, GitHub Actions and Cargo every week", () => {
   assert.ok(existsSync(path.join(root, "src-tauri/Cargo.toml")));
   assert.ok(existsSync(path.join(root, "package-lock.json")));
 });
+
+// Every SQL file that installs claim_push_delivery installs the same
+// reserve-before-send version, so upgrade order cannot bring back expiring claims.
+test("push claim SQL: all files install the same non-expiring claim function", () => {
+  const files = ["supabase/schema.sql", "supabase/upgrades/2026-12-push-delivery-claims.sql", "supabase/upgrades/2026-12-push-dedupe.sql"];
+  const bodies = files.map((file) => {
+    const sql = readFileSync(path.join(root, file), "utf8");
+    const match = sql.match(/create or replace function public\.claim_push_delivery\([\s\S]*?\n\$\$;/);
+    assert.ok(match, `${file} defines claim_push_delivery`);
+    return match[0].replace(/\s+/g, " ");
+  });
+  for (const body of bodies) {
+    assert.equal(body, bodies[0]);
+    assert.doesNotMatch(body, /claim_until|interval '2 minutes'/, "no expiring lease");
+    assert.match(body, /on conflict \(user_id, key\) do nothing/);
+  }
+  const old = readFileSync(path.join(root, "supabase/upgrades/2026-12-push-delivery-claims.sql"), "utf8");
+  assert.doesNotMatch(old, /Safe to run again/);
+});
