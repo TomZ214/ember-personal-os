@@ -7,6 +7,7 @@ import {
   Copy, CreditCard, Eye, EyeOff, KeyRound, Lock, LockOpen, Plus, ShieldCheck, StickyNote, Trash2,
 } from "lucide-react";
 import { decryptVault, deriveMediaKey, encryptVault, readVaultBlob, saveVaultBlob, VaultChangedError, type VaultBlob } from "@/lib/crypto";
+import { mergeVaultConflicts } from "@/lib/vaultConflicts";
 import { useT } from "@/lib/i18n";
 import type { VaultEntry } from "@/lib/types";
 import { MediaGallery } from "@/components/vault/MediaGallery";
@@ -160,9 +161,10 @@ function Gate({ onUnlock }: { onUnlock: (entries: VaultEntry[], pass: string, me
       if (raw !== null) {
         const plain = await decryptVault(pass, JSON.parse(raw) as VaultBlob);
         const key = await deriveMediaKey(pass);
-        if (readVaultBlob() !== raw) throw new VaultChangedError();
-        onUnlock(JSON.parse(plain) as VaultEntry[], pass, key, raw);
-        toast(t("vault.unlocked"));
+        const result = await mergeVaultConflicts(pass, JSON.parse(plain) as VaultEntry[], raw);
+        if (readVaultBlob() !== result.raw) throw new VaultChangedError();
+        onUnlock(result.entries, pass, key, result.raw);
+        toast(t(`vault.${result.status}`), result.status === "saveFailed" ? "error" : "success");
       } else {
         if (pass !== confirm) return setError(t("vault.passNoMatch"));
         const key = await deriveMediaKey(pass);

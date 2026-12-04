@@ -273,6 +273,30 @@ test("pending edits merge with realtime data before upload, including identifiab
   cleanup();
 });
 
+test("concurrent vault edits keep the local ciphertext active and queue each remote copy", async () => {
+  const f = syncFixture({ family: false });
+  const { queueVaultConflict } = sourceLoader({}, { localStorage: f.localStorage })("src/lib/vaultConflicts.ts");
+  const base = { ...f.cloud.emptyCloudData(), vaultBlob: "base ciphertext" };
+  f.setRemote("user", remoteRow(base, "2026-11-02T11:00:00Z"));
+  const cleanup = f.setup();
+  await f.run(0);
+  const local = f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "local ciphertext" }, base.vaultBlob);
+  const conflictKey = 'ember-vault-conflicts:"user"';
+
+  f.emitRemote("user", remoteRow(base));
+  assert.equal(f.localStorage.getItem(conflictKey), null, "an unchanged remote vault is not a conflict");
+  f.emitRemote("user", remoteRow({ ...base, vaultBlob: "first remote ciphertext" }, "2026-11-02T12:02:00Z"));
+  f.emitRemote("user", remoteRow({ ...base, vaultBlob: "second remote ciphertext" }, "2026-11-02T12:03:00Z"));
+  queueVaultConflict("second remote ciphertext");
+  assert.equal(f.crypto.readVaultBlob(), local);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem(conflictKey)), ["second remote ciphertext", "first remote ciphertext"]);
+
+  await f.run(2500);
+  assert.deepEqual(Object.keys(f.uploads.at(-1).data).sort(), Object.keys(base).sort());
+  assert.equal(f.uploads.at(-1).data.vaultBlob, local);
+  cleanup();
+});
+
 test("pending data is retained across an engine restart when deletions are ambiguous", async () => {
   const f = syncFixture({ family: false });
   const cleanup = f.setup();
@@ -298,6 +322,19 @@ test("a device synced before the account marker keeps syncing with its account w
   assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
   // nothing pending here, so the newer cloud state applies, as it always did
   assert.deepEqual(Array.from(f.state.tasks, (task) => task.title), ["Made elsewhere"]);
+  cleanup();
+});
+
+test("a last-sync stamp alone does not hand this device's data to an empty account", async () => {
+  const f = syncFixture({ family: false });
+  // an older build synced with some account whose session then expired
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T10:00:00Z");
+  f.useEmber.setState({ tasks: [{ id: "local", title: "Someone else's task" }] });
+  const cleanup = f.setup();
+  await f.run(0);
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0, "nothing uploaded to the empty account");
+  assert.equal(f.api.useCloudStatus.getState().accountChoice?.kind, "foreign-local-data");
   cleanup();
 });
 
@@ -401,7 +438,7 @@ test("the v2 migration preserves same-name records in every affected collection"
   })) assert.equal(f.state[collection][0].id, id);
 });
 
-function vaultFixture() {
+function vaultFixture({ realCrypto = false } = {}) {
   const localStorage = storage();
   const toasts = [];
   let slots, cursor;
@@ -427,9 +464,11 @@ function vaultFixture() {
   };
   const load = sourceLoader(mocks, { localStorage, window: {} });
   const crypto = load("src/lib/crypto.ts");
+  if (realCrypto) encrypt = crypto.encryptVault;
   mocks["@/lib/crypto"] = {
     ...crypto, encryptVault: (...args) => encrypt(...args),
-    decryptVault: async () => "[]", deriveMediaKey: async () => ({}),
+    decryptVault: realCrypto ? crypto.decryptVault : async () => "[]",
+    deriveMediaKey: async () => ({}),
   };
   const { default: VaultPage } = load("src/app/vault/page.tsx");
   const states = new Map();
@@ -460,10 +499,55 @@ function vaultFixture() {
     return render(node.type, node.props);
   };
   return {
-    crypto, toasts, localStorage, gate, addEntry, button, input,
+    crypto, toasts, localStorage, gate, addEntry, button, input, load,
     setEncrypt: (fn) => { encrypt = fn; },
   };
 }
+
+test("unlock merges queued vault entries by ID, saves through the vault listener and clears the copies", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const pass = "local passphrase";
+  const entry = (id, secret) => ({ id, title: id, secret, category: "notes" });
+  const local = [entry("shared", "local edit"), entry("local", "local only")];
+  const remote = [entry("shared", "remote edit"), entry("remote", "remote only")];
+  f.crypto.saveVaultBlob(await f.crypto.encryptVault(pass, JSON.stringify(local)), null);
+  queueVaultConflict(JSON.stringify(await f.crypto.encryptVault(pass, JSON.stringify(remote))));
+  const saved = [];
+  const unsubscribe = f.crypto.subscribeToVaultWrites(() => saved.push(f.crypto.readVaultBlob()));
+
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: pass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  unsubscribe();
+
+  assert.deepEqual(f.toasts, ["vault.mergedConflict"]);
+  assert.deepEqual(saved, [f.crypto.readVaultBlob()]);
+  assert.deepEqual(JSON.parse(await f.crypto.decryptVault(pass, JSON.parse(saved[0]))), [...local, remote[1]]);
+  assert.equal(f.localStorage.getItem("ember-vault-conflicts:null"), null);
+  assert.ok(f.addEntry(), "the vault is unlocked");
+});
+
+test("unlock keeps pending copies with a different passphrase or cloud owner", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const pass = "local passphrase";
+  const original = f.crypto.saveVaultBlob(await f.crypto.encryptVault(pass, "[]"), null);
+  const otherPass = JSON.stringify(await f.crypto.encryptVault("other passphrase", "[]"));
+  const otherOwner = JSON.stringify(await f.crypto.encryptVault(pass, "[]"));
+  f.localStorage.setItem("ember-cloud-owner", "other");
+  queueVaultConflict(otherOwner);
+  f.localStorage.setItem("ember-cloud-owner", "user");
+  queueVaultConflict(otherPass);
+
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: pass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+
+  assert.deepEqual(f.toasts, ["vault.unlocked"]);
+  assert.equal(f.crypto.readVaultBlob(), original);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem('ember-vault-conflicts:"user"')), [otherPass]);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem('ember-vault-conflicts:"other"')), [otherOwner]);
+  assert.ok(f.addEntry(), "the vault is unlocked");
+});
 
 test("the create form switches to unlock if cloud ciphertext arrives during encryption", async () => {
   const f = vaultFixture();
@@ -2181,6 +2265,24 @@ test("L2: moving an exam earlier pulls existing cards into due counts and sessio
   assert.equal(state().learn.cards[key].due, "2027-01-25");
   state().setLearnExam(pack.id, "");
   check("2027-01-09", 0);
+});
+
+test("the exam cutoff stops pulling a card forward once reviewed on the eve or exam day", () => {
+  const { buildSession, packStats, review } = sourceLoader()("src/lib/learn/srs.ts");
+  const exam = "2027-01-10";
+  const pack = { id: "pack", examDate: exam, cards: [{ id: "card" }], quiz: [] };
+  const before = { due: "2027-01-25", last: "2027-01-01", interval: 24, reps: 3, lapses: 0, ease: 2.5 };
+  const check = (today, card, expectedDue) => {
+    const progress = { exams: {}, quiz: {}, cards: { "pack:card": card } };
+    assert.equal(packStats(pack, progress, today).due, expectedDue);
+    assert.equal(buildSession([pack], progress, today).length, expectedDue);
+  };
+  for (const today of ["2027-01-09", exam]) {
+    check(today, before, 1);
+    check(today, review(before, 2, today, exam), 0);
+    check(today, review(before, 0, today, exam), 1);
+  }
+  check(exam, { ...before, last: "2027-01-09" }, 0);
 });
 
 test("L3: Berlin completions keep their local day when archived", () => {

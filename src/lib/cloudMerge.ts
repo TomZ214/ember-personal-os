@@ -1,4 +1,5 @@
 import type { CloudData } from "./store";
+import { queueVaultConflict } from "./vaultConflicts";
 
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -63,6 +64,13 @@ function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean,
 }
 
 export function mergeCloudData(local: CloudData, remote: CloudData, base?: CloudData): CloudData {
+  if (typeof local.vaultBlob === "string" && typeof remote.vaultBlob === "string" &&
+      local.vaultBlob !== remote.vaultBlob &&
+      local.vaultBlob !== base?.vaultBlob && remote.vaultBlob !== base?.vaultBlob) {
+    // Without a baseline (e.g. after a dirty restart), preserve both copies.
+    // Persist before returning so a storage failure cannot discard the remote vault.
+    queueVaultConflict(remote.vaultBlob);
+  }
   // Older snapshots omit newer top-level slices. Omission is not a deletion.
   return Object.fromEntries(Object.keys({ ...local, ...remote }).map((key) => {
     const field = key as keyof CloudData;
