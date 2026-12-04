@@ -1846,13 +1846,13 @@ test("H6: the shared push sender only contacts approved HTTPS services", async (
   const requests = [];
   let statusCode;
   const { sendPush } = sourceLoader({
-    "web-push": { default: {
+    "web-push": {
       setVapidDetails() {},
       sendNotification: async ({ endpoint }) => {
         requests.push(endpoint);
         if (statusCode) throw { statusCode };
       },
-    } },
+    },
   }, { process: { env: {} }, URL, console: { error() {} } })("src/lib/server/push.ts");
   const send = (endpoint) => sendPush({ endpoint, p256dh: "key", auth: "secret" }, { title: "Test" });
 
@@ -2695,13 +2695,13 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
   };
   const { GET } = sourceLoader({
     "@supabase/supabase-js": { createClient: () => sb },
-    "web-push": { default: {
+    "web-push": {
       setVapidDetails() {},
       async sendNotification({ endpoint }) {
         deliveries.push(endpoint);
         await send?.(deliveries.length);
       },
-    } },
+    },
   }, {
     Date: class extends Date {
       constructor(...args) { super(...(args.length ? args : [now])); }
@@ -2791,7 +2791,7 @@ test("push dedupe: a timeout with an unknown outcome keeps the reservation", asy
 test("push sender: unreachable push service may be retried, an unclear outcome may not", async () => {
   let failure;
   const { sendPush } = sourceLoader({
-    "web-push": { default: { setVapidDetails() {}, sendNotification: async () => { throw failure; } } },
+    "web-push": { setVapidDetails() {}, sendNotification: async () => { throw failure; } },
   }, { process: { env: {} }, URL, console: { error() {} } })("src/lib/server/push.ts");
   const send = () => sendPush({ endpoint: "https://fcm.googleapis.com/push", p256dh: "key", auth: "secret" }, { title: "Test" });
   for (const code of ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]) {
@@ -2936,4 +2936,65 @@ test("Dependabot watches npm, GitHub Actions and Cargo every week", () => {
   }
   assert.ok(existsSync(path.join(root, "src-tauri/Cargo.toml")));
   assert.ok(existsSync(path.join(root, "package-lock.json")));
+});
+
+// Web Push v4 exposes an ESM API with named exports.
+test("web-push v4 provides the named exports used by the push sender", async () => {
+  const source = readFileSync(path.join(root, "src/lib/server/push.ts"), "utf8");
+  const parsed = ts.createSourceFile("push.ts", source, ts.ScriptTarget.Latest, true);
+  const imports = parsed.statements.filter((statement) =>
+    ts.isImportDeclaration(statement) &&
+    ts.isStringLiteral(statement.moduleSpecifier) &&
+    statement.moduleSpecifier.text === "web-push"
+  );
+  assert.equal(imports.length, 1);
+  const clause = imports[0].importClause;
+  assert.ok(clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings));
+  assert.deepEqual(clause.namedBindings.elements.map((element) => element.name.text).sort(), [
+    "sendNotification",
+    "setVapidDetails",
+  ]);
+
+  const manifest = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.equal(manifest.dependencies["web-push"], "^4.0.0");
+
+  const webPush = await import("web-push");
+  assert.equal(Object.hasOwn(webPush, "default"), false);
+  const { setVapidDetails, sendNotification } = webPush;
+  assert.equal(typeof setVapidDetails, "function");
+  assert.equal(typeof sendNotification, "function");
+
+  // The real library signs a request with the named exports, called the way push.ts calls them.
+  const { publicKey, privateKey } = webPush.generateVAPIDKeys();
+  setVapidDetails("mailto:test@example.com", publicKey, privateKey);
+  const { createECDH, randomBytes } = await import("node:crypto");
+  const browser = createECDH("prime256v1");
+  browser.generateKeys();
+  const request = webPush.generateRequestDetails(
+    { endpoint: "https://fcm.googleapis.com/fcm/send/test", keys: {
+      p256dh: browser.getPublicKey().toString("base64url"), auth: randomBytes(16).toString("base64url"),
+    } },
+    JSON.stringify({ title: "Test" }),
+    { TTL: 3600, timeout: 10_000 },
+  );
+  assert.equal(request.method, "POST");
+  assert.match(request.headers.Authorization, /^vapid t=.+, k=/);
+  assert.equal(request.headers.TTL, 3600);
+});
+
+// One Node major everywhere: Netlify, CI, the desktop build and package.json engines.
+test("Node version is pinned to the same major on Netlify, in CI and in package.json", () => {
+  const read = (file) => readFileSync(path.join(root, file), "utf8");
+  const netlify = read("netlify.toml").match(/^\s*NODE_VERSION\s*=\s*"(\d+)"/m)?.[1];
+  assert.ok(netlify, "netlify.toml pins NODE_VERSION");
+  for (const workflow of [".github/workflows/ci.yml", ".github/workflows/desktop-release.yml"]) {
+    assert.deepEqual([...read(workflow).matchAll(/node-version:\s*(\d+)/g)].map((m) => m[1]), [netlify], workflow);
+  }
+  assert.equal(JSON.parse(read("package.json")).engines.node, `>=${netlify}`);
+  // what the dependencies need must fit the pinned major
+  for (const dep of ["web-push", "@supabase/supabase-js", "next"]) {
+    const range = JSON.parse(read(`node_modules/${dep}/package.json`)).engines?.node ?? "";
+    const min = Number(range.match(/(\d+)/)?.[1] ?? 0);
+    assert.ok(min <= Number(netlify), `${dep} needs node ${range}`);
+  }
 });

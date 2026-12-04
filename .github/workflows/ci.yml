@@ -35,8 +35,8 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          # Next.js 16 needs >=20.9. Same major as desktop-release.yml; @types/node is ^20.
-          node-version: 20
+          # Same major as Netlify (netlify.toml) and desktop-release.yml.
+          node-version: 22
           cache: npm
           cache-dependency-path: package-lock.json
 
