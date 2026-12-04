@@ -3087,6 +3087,28 @@ test("desktop build is reproducible and a manual run only creates a draft", () =
   assert.match(workflow, /tagName: \$\{\{ github\.event_name == 'workflow_dispatch' && format\('desktop-test-\{0\}', github\.run_number\) \|\| github\.ref_name \}\}/);
 });
 
+// eslint-config-next is released together with next; a mismatch lints against the wrong rules.
+test("eslint-config-next is pinned to the same version as next", () => {
+  const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.match(pkg.dependencies.next, /^\d+\.\d+\.\d+$/, "next is pinned exactly");
+  assert.equal(pkg.devDependencies["eslint-config-next"], pkg.dependencies.next);
+  const lock = JSON.parse(readFileSync(path.join(root, "package-lock.json"), "utf8")).packages;
+  assert.equal(lock["node_modules/next"].version, pkg.dependencies.next);
+  assert.equal(lock["node_modules/eslint-config-next"].version, pkg.dependencies.next);
+  assert.equal(lock["node_modules/@next/eslint-plugin-next"].version, pkg.dependencies.next);
+});
+
+// Next 16.5 rewrites AGENTS.md from `next dev` unless both options are off.
+test("next.config keeps Next from rewriting AGENTS.md", () => {
+  const config = readFileSync(path.join(root, "next.config.ts"), "utf8");
+  assert.match(config, /^\s*agentRules:\s*false,/m);
+  assert.match(config, /experimental:\s*\{[^}]*agentUpgrade:\s*false/);
+  const agents = readFileSync(path.join(root, "AGENTS.md"), "utf8");
+  // Without markers Next neither rewrites nor deletes the hand-written hint.
+  assert.doesNotMatch(agents, /nextjs-agent-(rules|upgrade)/, "no Next-managed block");
+  assert.match(agents, /node_modules\/next\/dist\/docs\//, "the Next docs hint stays");
+});
+
 // Review: quick-entry titles keep location words and drop date/time prefixes.
 test("quick-add removes prefixes and treats am as a location word when text follows", () => {
   const DateAtNoon = class extends Date {
