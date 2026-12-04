@@ -40,9 +40,13 @@ Der Besitzer will es so: **Codex** baut das Backend, **Claude** kümmert sich um
 - Ändere nur Dateien im Arbeitsverzeichnis. Nicht committen und nicht pushen, das übernimmt Claude nach der Prüfung.
 - Halte die Regeln oben ein: Next.js-Doku in `node_modules/next/dist/docs/` lesen, Lern-Paket-IDs nie ändern.
 
-# Modellwahl: so günstig wie möglich, so stark wie nötig
+# Modellwahl: Top-Ergebnis zuerst, ohne Tokens zu verschwenden
 
-Der Besitzer will keine Tokens verschwenden. Bei jeder Aufgabe nach Schwere entscheiden, welches Modell sie bekommt.
+**Qualität geht vor.** Das Ziel ist kein Minimalprinzip: Jede Aufgabe soll ein Top-Ergebnis liefern. Gespart wird nur dort, wo ein günstigeres Modell nachweislich genauso gut ist. Bei jeder Aufgabe nach Schwere entscheiden, welches Modell sie bekommt.
+
+- **Im Zweifel das stärkere Modell.** Wenn nicht sicher ist, ob ein kleines Modell das Ergebnis genauso gut hinbekommt, bekommt die Aufgabe das stärkere.
+- **Was sichtbar oder heikel ist, bleibt beim starken Modell.** Dazu gehören Design, Gestaltung, alles, was der Besitzer direkt sieht, Datenlogik, Sicherheit und schwierige Fehler.
+- **Geliefertes wird geprüft.** Was ein günstigeres Modell abliefert, prüft die Hauptsitzung. Reicht es nicht für ein Top-Ergebnis, wird es nachgebessert oder neu gemacht, notfalls mit dem stärkeren Modell.
 
 **Claude:**
 - **Hauptsitzung:** planen, Design-Entscheidungen treffen, schwierige Fehler suchen, Ergebnisse prüfen und mit dem Besitzer reden.
@@ -60,7 +64,7 @@ Der Besitzer will keine Tokens verschwenden. Bei jeder Aufgabe nach Schwere ents
 - **Auftrag an einen Agenten:** Er braucht alles, was er wissen muss, also Dateien, Ziel und wie geprüft wird. Sein Ergebnis prüft die Hauptsitzung, bevor es committet wird.
 
 **Codex** (Backend), über `codex:codex-rescue` bzw. `codex-companion.mjs task`:
-- **Kleine, klare Backend-Aufgaben:** `--model gpt-5.4-mini`, für ganz Einfaches `--model spark`.
+- **Kleine, klare Backend-Aufgaben:** `--model gpt-5.4-mini`, für ganz Einfaches `--model spark`. Nur wenn das Ergebnis damit genauso gut wird.
 - **Normale Aufgaben:** Codex-Standardmodell, also kein `--model`.
 - **Nur für schwierige Aufgaben** wie Sync-Konflikte, Verschlüsselung oder Datenmigrationen: zusätzlich `--effort high`, im Ausnahmefall `xhigh`.
 - **Reviews:** `/codex:review` nur bei größeren Backend-Änderungen, nicht bei jeder Kleinigkeit.
