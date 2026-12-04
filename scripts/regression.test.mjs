@@ -2315,3 +2315,19 @@ test("L3: Berlin completions keep their local day when archived", () => {
     else process.env.TZ = previousTZ;
   }
 });
+
+// Dependabot keeps npm, GitHub Actions and Cargo (src-tauri) up to date, weekly.
+test("Dependabot watches npm, GitHub Actions and Cargo every week", () => {
+  const config = readFileSync(path.join(root, ".github/dependabot.yml"), "utf8");
+  assert.match(config, /^version: 2$/m);
+  const blocks = config.split(/^\s*- package-ecosystem:\s*/m).slice(1);
+  const byEcosystem = Object.fromEntries(blocks.map((block) => [block.split(/\s/)[0], block]));
+  for (const [ecosystem, directory] of [["npm", "/"], ["github-actions", "/"], ["cargo", "/src-tauri"]]) {
+    const block = byEcosystem[ecosystem];
+    assert.ok(block, `${ecosystem} is missing`);
+    assert.match(block, new RegExp(`^\\s*directory: ${directory.replace("/", "\\/")}\\s*$`, "m"), `${ecosystem} directory`);
+    assert.match(block, /^\s*interval: weekly\s*$/m, `${ecosystem} interval`);
+  }
+  assert.ok(existsSync(path.join(root, "src-tauri/Cargo.toml")));
+  assert.ok(existsSync(path.join(root, "package-lock.json")));
+});
