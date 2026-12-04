@@ -2,7 +2,7 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { dayKey, todayKey } from "./dates";
+import { completionDayKey, dayKey, todayKey } from "./dates";
 import { advanceEnd, nextOccurrence as ruleNext, ruleExhausted, ruleForTask } from "./recurrence";
 import { purgeSeedData } from "./migrations";
 import { cleanProfile, emptyNutrition, type FoodEntry, type Food, type Meal, type NutritionProfile, type NutritionState } from "./nutrition";
@@ -29,9 +29,13 @@ export const COMPLETED_TASK_TTL_HOURS = 36;
  * with its due date/time rolled forward per the (possibly advanced) rule.
  */
 function nextTaskOccurrence(task: Task, order: number): Task | null {
-  const rule = ruleForTask(task);
+  let rule = ruleForTask(task);
   if (rule.freq === "none" || ruleExhausted(rule)) return null;
   const from = task.due ?? todayKey();
+  if (rule.freq === "monthly" && rule.monthly?.mode !== "weekday" && rule.monthly?.day === undefined) {
+    const day = Number(from.slice(8, 10));
+    if (day >= 1 && day <= 31) rule = { ...rule, monthly: { mode: "day", day } };
+  }
   const next = ruleNext(rule, from, task.time);
   if (!next) return null;
   return {
@@ -82,6 +86,7 @@ export interface CloudData {
 interface EmberState {
   seeded: boolean;
   hydrated: boolean;
+  importedInboxIds: Record<string, true>;
 
   tasks: Task[];
   events: EventItem[];
@@ -210,6 +215,7 @@ export const useEmber = create<EmberState>()(
     (set, get) => ({
       seeded: false,
       hydrated: false,
+      importedInboxIds: {},
 
       tasks: [],
       events: [],
@@ -262,20 +268,26 @@ export const useEmber = create<EmberState>()(
       },
 
       addTask: (t) =>
-        set((s) => ({
-          tasks: [
-            {
-              id: uid(), title: t.title, notes: t.notes, status: t.status ?? "todo",
-              priority: t.priority ?? "medium", due: t.due, time: t.time, tags: t.tags ?? [],
-              subtasks: t.subtasks ?? [], createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-              recurrence: t.recurrence ?? "none", repeat: t.repeat, reminder: t.reminder ?? null,
-              sharedId: t.sharedId,
-              order: Math.min(0, ...s.tasks.map((x) => x.order)) - 1,
-            },
-            ...s.tasks,
-          ],
-        })),
+        set((s) => {
+          if (t.sharedId && (s.importedInboxIds[t.sharedId] || s.tasks.some((task) => task.sharedId === t.sharedId))) {
+            return { importedInboxIds: { ...s.importedInboxIds, [t.sharedId]: true } };
+          }
+          return {
+            ...(t.sharedId && { importedInboxIds: { ...s.importedInboxIds, [t.sharedId]: true } }),
+            tasks: [
+              {
+                id: t.sharedId ?? uid(), title: t.title, notes: t.notes, status: t.status ?? "todo",
+                priority: t.priority ?? "medium", due: t.due, time: t.time, tags: t.tags ?? [],
+                subtasks: t.subtasks ?? [], createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                recurrence: t.recurrence ?? "none", repeat: t.repeat, reminder: t.reminder ?? null,
+                sharedId: t.sharedId,
+                order: Math.min(0, ...s.tasks.map((x) => x.order)) - 1,
+              },
+              ...s.tasks,
+            ],
+          };
+        }),
       updateTask: (id, patch) =>
         set((s) => {
           const spawned: Task[] = [];
@@ -312,7 +324,8 @@ export const useEmber = create<EmberState>()(
 
             // remember the completion before dropping the task, so the
             // two-week activity chart keeps its shape
-            const day = t.completedAt.slice(0, 10);
+            const day = completionDayKey(t.completedAt);
+            if (!day) return true;
             log[day] = (log[day] ?? 0) + 1;
             removed++;
             return false;
@@ -592,7 +605,7 @@ export const useEmber = create<EmberState>()(
       name: "ember-os",
       version: 3,
       migrate: (persisted, version) => {
-        // v2: demo data is gone for good — scrub anything the old seed created
+        // v2: retire the demo seed flag without removing unverifiable records
         let s = version < 2 ? (purgeSeedData(persisted as EmberState) as EmberState) : (persisted as EmberState);
         // v3: the contacts page was removed; drop its leftovers rather than
         // carrying an orphaned array around forever

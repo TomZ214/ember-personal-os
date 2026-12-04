@@ -7,6 +7,7 @@ import { webcrypto } from "node:crypto";
 import { test } from "node:test";
 import ts from "typescript";
 import { createStore } from "zustand/vanilla";
+import { createJSONStorage, persist } from "zustand/middleware";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(import.meta.dirname, "..");
@@ -29,11 +30,11 @@ function sourceLoader(mocks = {}, globals = {}) {
     const loaded = { exports: {} };
     cache.set(file, loaded);
     const code = ts.transpileModule(readFileSync(file, "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
       fileName: file,
     }).outputText;
     vm.runInNewContext(code, {
-      module: loaded, exports: loaded.exports, console, Date, crypto: webcrypto,
+      module: loaded, exports: loaded.exports, console, Date, crypto: webcrypto, TextEncoder, TextDecoder, btoa, atob,
       setTimeout, clearTimeout, localStorage: storage(), ...globals,
       require: (name) => {
         if (Object.hasOwn(mocks, name)) return mocks[name];
@@ -52,15 +53,18 @@ function sourceLoader(mocks = {}, globals = {}) {
   return (file) => load(path.join(root, file));
 }
 
-function syncFixture() {
-  let effect, auth, listener;
+function syncFixture({ family = true, localStorage = storage() } = {}) {
+  let effect, auth;
   let session = { user: { id: "user", email: "test@example.com" } };
   let pulls = 0, claims = 0, pushes = 0;
-  let pull = async () => null;
+  const uploads = [], acknowledgements = [];
+  const remote = new Map();
+  let pull = async (uid) => remote.get(uid) ?? null;
+  let inbox = family ? [{ id: "family-task", title: "Family task" }] : [];
+  let acknowledge = async () => {};
+  let beforePush = async () => {};
   const timers = new Map();
-  const localStorage = storage();
-  const state = { tasks: [], addTask: (task) => { state.tasks.push(task); listener?.(); } };
-  const channel = { on: () => channel, subscribe: () => channel };
+  const channels = new Map();
   const sb = {
     auth: {
       getSession: async () => ({ data: { session } }),
@@ -69,49 +73,85 @@ function syncFixture() {
         return { data: { subscription: { unsubscribe() {} } } };
       },
     },
-    channel: () => channel,
+    channel: (name) => {
+      const listeners = new Map();
+      channels.set(name, listeners);
+      const channel = {
+        on: (_event, filter, fn) => { listeners.set(filter.table, fn); return channel; },
+        subscribe: () => channel,
+      };
+      return channel;
+    },
     removeChannel() {},
   };
-  const load = sourceLoader({
-    react: { useEffect: (fn) => { effect = fn; }, useRef: () => ({ current: false }) },
+  const mocks = {
+    react: { useEffect: (fn) => { effect = fn; } },
     zustand: { create },
-    "@/lib/cloud": {
-      supabase: async () => sb, cloudConfigured: () => true,
-      LAST_SYNC_KEY: "last-sync", deviceId: () => "device",
-      pullCloud: async () => { pulls++; return pull(); },
-      pushCloud: async () => { pushes++; return "2026-11-02T12:00:00Z"; },
-      claimInboxTasks: async () => { claims++; return [{ id: "family-task", title: "Family task" }]; },
-      reconcileSharedTasks: async () => {},
-      applyCloudData: (data) => { state.tasks = [...data.tasks]; listener?.(); },
+    "zustand/middleware": {
+      persist: (initializer, options) => persist(initializer, {
+        ...options, storage: createJSONStorage(() => localStorage),
+      }),
     },
-    "@/lib/store": { useEmber: {
-      getState: () => state,
-      subscribe: (fn) => { listener = fn; return () => { listener = null; }; },
-    } },
     "@/lib/push": { refreshPushSubscription: async () => {} },
     "@/components/ui/toast": { toast() {} },
-  }, {
+  };
+  const load = sourceLoader(mocks, {
     localStorage,
     setTimeout: (fn, delay) => { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
     clearTimeout: (id) => timers.delete(id),
   });
+  const cloud = load("src/lib/cloud.ts");
+  const crypto = load("src/lib/crypto.ts");
+  const { useEmber } = load("src/lib/store.ts");
+  mocks["@/lib/cloud"] = {
+    ...cloud, supabase: async () => sb, cloudConfigured: () => true,
+    deviceId: () => "device",
+    pullCloud: async (uid) => { pulls++; return pull(uid); },
+    pushCloud: async (uid, data, previous, isCurrent, expectedOwner = uid) => {
+      await beforePush(uid);
+      if (!isCurrent() || localStorage.getItem(cloud.SYNC_OWNER_KEY) !== expectedOwner) return null;
+      if ((remote.get(uid)?.updated_at ?? null) !== previous) return null;
+      pushes++;
+      uploads.push({ uid, data, previous });
+      const updated_at = new Date(Math.max(
+        Date.UTC(2026, 10, 2, 12, 0, pushes),
+        previous ? Date.parse(previous) + 1 : 0,
+      )).toISOString();
+      remote.set(uid, { data, updated_at, device_id: "device" });
+      return updated_at;
+    },
+    readInboxTasks: async () => { claims++; return inbox; },
+    acknowledgeInboxTasks: async (_uid, ids) => {
+      acknowledgements.push(ids);
+      await acknowledge();
+      inbox = inbox.filter((row) => !ids.includes(row.id));
+    },
+    reconcileSharedTasks: async () => {},
+  };
   const api = load("src/hooks/useCloudSync.ts");
   api.CloudSyncEngine();
   return {
-    api, state, localStorage,
+    api, cloud, crypto, localStorage, uploads, acknowledgements, useEmber,
+    get state() { return useEmber.getState(); },
     setup: () => effect(),
-    setPull: (fn) => { pull = fn; },
-    change: () => listener?.(),
+    setPull: (fn) => { pull = fn ?? (async (uid) => remote.get(uid) ?? null); },
+    setAcknowledge: (fn) => { acknowledge = fn; },
+    setBeforePush: (fn) => { beforePush = fn; },
+    change: () => useEmber.getState().addTask({ title: "Local edit" }),
+    signIn: (id) => { session = { user: { id } }; auth("SIGNED_IN", session); },
     signOut: () => { session = null; auth("SIGNED_OUT", null); },
+    setRemote: (uid, row) => remote.set(uid, row),
+    emitRemote(uid, row) {
+      remote.set(uid, row);
+      channels.get(`os_state_${uid}`).get("os_state")({ new: row });
+    },
     counters: () => ({ pulls, claims, pushes }),
     async run(delay) {
-      // the client arrives asynchronously; let the engine start first
-      for (let i = 0; i < 12; i++) await Promise.resolve();
+      for (let i = 0; i < 20; i++) await Promise.resolve();
       for (const [id, timer] of [...timers]) {
         if (timer.delay === delay) { timers.delete(id); await timer.fn(); }
       }
-      // Settle the initial reconciliation/inbox promise chain.
-      for (let i = 0; i < 12; i++) await Promise.resolve();
+      for (let i = 0; i < 20; i++) await Promise.resolve();
     },
   };
 }
@@ -145,12 +185,15 @@ test("the initial cloud pull completes before family tasks are claimed", async (
   const cleanup = f.setup();
   await f.run(0);
   assert.equal(f.counters().claims, 0);
-  resolvePull({ updated_at: "2026-11-02T10:00:00Z", data: { tasks: [{ title: "Remote task" }] } });
+  const row = remoteRow({ tasks: [{ id: "remote", title: "Remote task" }] }, "2026-11-02T10:00:00Z");
+  f.setRemote("user", row);
+  resolvePull(row);
   await f.run(0);
   assert.equal(f.state.tasks.length, 2);
-  assert.equal(f.state.tasks[1].sharedId, "family-task");
+  assert.equal(f.state.tasks[0].sharedId, "family-task");
   // A real edit immediately after a pull must still upload.
   const before = f.counters().pushes;
+  f.setPull();
   f.change();
   await f.run(2500);
   assert.equal(f.counters().pushes, before + 1);
@@ -159,6 +202,7 @@ test("the initial cloud pull completes before family tasks are claimed", async (
 
 test("nothing is uploaded before the first pull settles; changes made meanwhile follow it", async () => {
   const f = syncFixture();
+  f.localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "user");
   let resolvePull;
   f.setPull(() => new Promise((resolve) => { resolvePull = resolve; }));
   const cleanup = f.setup();
@@ -169,7 +213,9 @@ test("nothing is uploaded before the first pull settles; changes made meanwhile 
   assert.equal(f.counters().pushes, 0, "no upload ahead of the pull");
   resolvePull(null);
   await f.run(0);
+  assert.ok(f.uploads[0].data.tasks.some((task) => task.title === "Local edit"));
   const afterPull = f.counters().pushes;
+  f.setPull();
   await f.run(2500);
   assert.equal(f.counters().pushes, afterPull + 1, "the held-back change goes up once the pull has settled");
   cleanup();
@@ -187,6 +233,432 @@ test("a pull finishing after sign-out cannot replace local data or claim tasks",
   assert.equal(f.state.tasks.length, 0);
   assert.equal(f.counters().claims, 0);
   cleanup();
+});
+
+const remoteRow = (data, updated_at = "2026-11-02T12:01:00Z") => ({
+  data, updated_at, device_id: "other-device",
+});
+
+test("pending edits merge with realtime data before upload, including identifiable deletions", async () => {
+  const f = syncFixture({ family: false });
+  const base = [
+    { id: "edited", title: "Original", updatedAt: "2026-11-02T10:00:00Z" },
+    { id: "remote-wins", title: "Original", updatedAt: "2026-11-02T10:00:00Z" },
+    { id: "remote-deleted", title: "Delete on remote" },
+    { id: "local-deleted", title: "Delete locally" },
+  ];
+  f.setRemote("user", remoteRow({ ...f.cloud.emptyCloudData(), tasks: base }, "2026-11-02T11:00:00Z"));
+  const cleanup = f.setup();
+  await f.run(0);
+  f.useEmber.setState({
+    tasks: [
+      { ...base[0], title: "Local edit", updatedAt: "2026-11-02T11:30:00Z" },
+      { ...base[1], title: "Older edit", updatedAt: "2026-11-02T11:30:00Z" },
+      base[2],
+      { id: "local-only", title: "Local addition" },
+    ],
+  });
+  f.emitRemote("user", remoteRow({ ...f.cloud.emptyCloudData(), tasks: [
+    base[0],
+    { ...base[1], title: "Newer edit", updatedAt: "2026-11-02T11:45:00Z" },
+    { title: base[3].title, id: base[3].id },
+    { id: "remote-only", title: "Remote addition" },
+  ] }));
+  const titles = ["Local edit", "Local addition", "Newer edit", "Remote addition"].sort();
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.title).sort(), titles);
+  assert.equal(f.uploads.length, 0);
+  await f.run(2500);
+  assert.equal(f.uploads[0].previous, "2026-11-02T12:01:00Z");
+  assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.title).sort(), titles);
+  cleanup();
+});
+
+test("concurrent vault edits keep the local ciphertext active and queue each remote copy", async () => {
+  const f = syncFixture({ family: false });
+  const { queueVaultConflict } = sourceLoader({}, { localStorage: f.localStorage })("src/lib/vaultConflicts.ts");
+  const base = { ...f.cloud.emptyCloudData(), vaultBlob: "base ciphertext" };
+  f.setRemote("user", remoteRow(base, "2026-11-02T11:00:00Z"));
+  const cleanup = f.setup();
+  await f.run(0);
+  const local = f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "local ciphertext" }, base.vaultBlob);
+  const conflictKey = 'ember-vault-conflicts:"user"';
+
+  f.emitRemote("user", remoteRow(base));
+  assert.equal(f.localStorage.getItem(conflictKey), null, "an unchanged remote vault is not a conflict");
+  f.emitRemote("user", remoteRow({ ...base, vaultBlob: "first remote ciphertext" }, "2026-11-02T12:02:00Z"));
+  f.emitRemote("user", remoteRow({ ...base, vaultBlob: "second remote ciphertext" }, "2026-11-02T12:03:00Z"));
+  queueVaultConflict("second remote ciphertext");
+  assert.equal(f.crypto.readVaultBlob(), local);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem(conflictKey)), ["second remote ciphertext", "first remote ciphertext"]);
+
+  await f.run(2500);
+  assert.deepEqual(Object.keys(f.uploads.at(-1).data).sort(), Object.keys(base).sort());
+  assert.equal(f.uploads.at(-1).data.vaultBlob, local);
+  cleanup();
+});
+
+test("pending data is retained across an engine restart when deletions are ambiguous", async () => {
+  const f = syncFixture({ family: false });
+  const cleanup = f.setup();
+  await f.run(0);
+  f.change();
+  cleanup();
+  f.setRemote("user", remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "remote", title: "Remote" }] }));
+  const secondCleanup = f.setup();
+  await f.run(0);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.title).sort(), ["Local edit", "Remote"]);
+  secondCleanup();
+});
+
+test("a device synced before the account marker keeps syncing with its account without asking", async () => {
+  const f = syncFixture({ family: false });
+  // synced with this account by an older build: a last-sync stamp, no owner marker
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T10:00:00Z");
+  f.useEmber.setState({ tasks: [{ id: "local", title: "Made on this device" }] });
+  f.setRemote("user", remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "remote", title: "Made elsewhere" }] }, "2026-11-02T11:00:00Z"));
+  const cleanup = f.setup();
+  await f.run(0);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, null, "no account question for the same account");
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  // nothing pending here, so the newer cloud state applies, as it always did
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.title), ["Made elsewhere"]);
+  cleanup();
+});
+
+test("a last-sync stamp alone does not hand this device's data to an empty account", async () => {
+  const f = syncFixture({ family: false });
+  // an older build synced with some account whose session then expired
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T10:00:00Z");
+  f.useEmber.setState({ tasks: [{ id: "local", title: "Someone else's task" }] });
+  const cleanup = f.setup();
+  await f.run(0);
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0, "nothing uploaded to the empty account");
+  assert.equal(f.api.useCloudStatus.getState().accountChoice?.kind, "foreign-local-data");
+  cleanup();
+});
+
+for (const decision of ["keepLocalData", "startFresh"]) {
+  test(`an empty foreign account does nothing until ${decision} is chosen`, async () => {
+    const f = syncFixture({ family: false });
+    const cleanup = f.setup();
+    await f.run(0);
+    f.change();
+    f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "ciphertext" }, null);
+    await f.run(2500);
+    f.signOut();
+    f.signIn("other");
+    await f.run(0);
+    await f.api.cloudSyncNow();
+    await f.run(2500);
+    assert.equal(f.uploads.filter((upload) => upload.uid === "other").length, 0);
+    assert.equal(f.api.useCloudStatus.getState().accountChoice.kind, "foreign-local-data");
+    assert.equal(f.api.useCloudStatus.getState().accountChoice.previousAccountId, "user");
+    await f.api[decision]();
+    const adopted = decision === "keepLocalData";
+    const { data } = f.uploads.find((upload) => upload.uid === "other");
+    assert.equal(data.tasks.length, adopted ? 1 : 0);
+    assert.equal(data.vaultBlob, adopted ? f.crypto.readVaultBlob() : null);
+    if (adopted) assert.match(data.vaultBlob, /ciphertext/);
+    else assert.equal(f.crypto.readVaultBlob(), null);
+    assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "other");
+    assert.equal(f.api.useCloudStatus.getState().accountChoice, null);
+    cleanup();
+  });
+}
+
+test("adopting local data cannot overwrite an account populated after the pull", async () => {
+  const f = syncFixture({ family: false });
+  const cleanup = f.setup();
+  await f.run(0);
+  f.change();
+  await f.run(2500);
+  f.signIn("other");
+  await f.run(0);
+  f.setBeforePush(async (uid) => {
+    f.setRemote(uid, remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "existing", title: "Existing cloud data" }] }));
+  });
+  await f.api.keepLocalData();
+  await f.run(2500);
+  assert.equal(f.uploads.some((upload) => upload.uid === "other"), false);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.equal(f.api.useCloudStatus.getState().accountChoice.hasCloudData, true);
+  assert.equal(f.state.tasks[0].title, "Local edit");
+  cleanup();
+});
+
+test("switching to an existing cloud account loads its data and clears any foreign vault", async () => {
+  const f = syncFixture({ family: false });
+  const cleanup = f.setup();
+  await f.run(0);
+  f.change();
+  f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "ciphertext" }, null);
+  await f.run(2500);
+  const olderData = f.cloud.emptyCloudData();
+  delete olderData.vaultBlob;
+  f.setRemote("other", remoteRow({ ...olderData, tasks: [{ id: "other", title: "Other account" }] }));
+  f.signIn("other");
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.title), ["Other account"]);
+  assert.equal(f.crypto.readVaultBlob(), null);
+  assert.equal(f.uploads.some((upload) => upload.uid === "other"), false);
+  cleanup();
+});
+
+test("legacy unowned ciphertext requires a choice before uploading to an empty account", async () => {
+  const f = syncFixture({ family: false });
+  f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "legacy-ciphertext" }, null);
+  const cleanup = f.setup();
+  await f.run(0);
+  assert.equal(f.uploads.length, 0);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice.previousAccountId, null);
+  cleanup();
+});
+
+test("the v2 migration preserves same-name records in every affected collection", () => {
+  const localStorage = storage();
+  localStorage.setItem("ember-os", JSON.stringify({ version: 1, state: {
+    seeded: true,
+    tasks: [{ id: "my-task", title: "Renew passport" }],
+    events: [{ id: "my-event", title: "Team standup" }],
+    notes: [{ id: "my-note", title: "Lisbon trip planning" }],
+    folders: [{ id: "my-folder", name: "Ideas" }],
+    habits: [{ id: "my-habit", name: "Morning run" }],
+    goals: [{ id: "my-goal", title: "Run a half marathon" }],
+    txns: [{ id: "my-txn", note: "Weekly groceries" }],
+    subs: [{ id: "my-sub", name: "Spotify" }],
+    mails: [{ id: "my-mail", subject: "Climbing Saturday?" }],
+  } }));
+  const f = syncFixture({ localStorage });
+  assert.equal(f.state.seeded, false);
+  for (const [collection, id] of Object.entries({
+    tasks: "my-task", events: "my-event", notes: "my-note", folders: "my-folder", habits: "my-habit",
+    goals: "my-goal", txns: "my-txn", subs: "my-sub", mails: "my-mail",
+  })) assert.equal(f.state[collection][0].id, id);
+});
+
+function vaultFixture({ realCrypto = false } = {}) {
+  const localStorage = storage();
+  const toasts = [];
+  let slots, cursor;
+  let encrypt = async () => ({ salt: "salt", iv: "iv", data: "new-ciphertext" });
+  const mocks = {
+    react: {
+      useState(initial) {
+        const index = cursor++;
+        const state = slots;
+        if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
+        return [state[index], (value) => { state[index] = value; }];
+      },
+    },
+    "framer-motion": { motion: { div: "div" }, AnimatePresence: "div" },
+    "@/lib/motion": { SHAKE: {}, SPRING: {}, tile: {}, withFade: () => ({}) },
+    "@/lib/i18n": { useT: () => (key) => key },
+    "@/components/vault/MediaGallery": { MediaGallery: "gallery" },
+    "@/components/ui/Button": { Button: "button" },
+    "@/components/ui/Modal": { Modal: "modal" },
+    "@/components/ui/inputs": { Input: "input", Label: "label", Select: "select" },
+    "@/components/ui/misc": { EmptyState: "empty", PageHeader: "header" },
+    "@/components/ui/toast": { toast: (key) => { toasts.push(key); } },
+  };
+  const load = sourceLoader(mocks, { localStorage, window: {} });
+  const crypto = load("src/lib/crypto.ts");
+  if (realCrypto) encrypt = crypto.encryptVault;
+  mocks["@/lib/crypto"] = {
+    ...crypto, encryptVault: (...args) => encrypt(...args),
+    decryptVault: realCrypto ? crypto.decryptVault : async () => "[]",
+    deriveMediaKey: async () => ({}),
+  };
+  const { default: VaultPage } = load("src/app/vault/page.tsx");
+  const states = new Map();
+  const render = (component, props) => {
+    if (!states.has(component)) states.set(component, []);
+    slots = states.get(component);
+    cursor = 0;
+    return component(props);
+  };
+  function* walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const child of node) yield* walk(child);
+    } else {
+      yield node;
+      yield* walk(node.props.children);
+    }
+  }
+  const find = (tree, predicate) => [...walk(tree)].find(predicate)?.props;
+  const button = (tree, label) => find(tree, (node) => node.type === "button" && node.props.children === label);
+  const input = (tree, placeholder) => find(tree, (node) => node.type === "input" && node.props.placeholder === placeholder);
+  const gate = () => {
+    const node = [...walk(render(VaultPage))].find((element) => element.type.name === "Gate");
+    return render(node.type, node.props);
+  };
+  const addEntry = () => {
+    const node = [...walk(render(VaultPage))].find((element) => element.type.name === "AddEntry");
+    return render(node.type, node.props);
+  };
+  return {
+    crypto, toasts, localStorage, gate, addEntry, button, input, load,
+    setEncrypt: (fn) => { encrypt = fn; },
+  };
+}
+
+test("unlock merges queued vault entries by ID, saves through the vault listener and clears the copies", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const pass = "local passphrase";
+  const entry = (id, secret) => ({ id, title: id, secret, category: "notes" });
+  const local = [entry("shared", "local edit"), entry("local", "local only")];
+  const remote = [entry("shared", "remote edit"), entry("remote", "remote only")];
+  f.crypto.saveVaultBlob(await f.crypto.encryptVault(pass, JSON.stringify(local)), null);
+  queueVaultConflict(JSON.stringify(await f.crypto.encryptVault(pass, JSON.stringify(remote))));
+  const saved = [];
+  const unsubscribe = f.crypto.subscribeToVaultWrites(() => saved.push(f.crypto.readVaultBlob()));
+
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: pass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  unsubscribe();
+
+  assert.deepEqual(f.toasts, ["vault.mergedConflict"]);
+  assert.deepEqual(saved, [f.crypto.readVaultBlob()]);
+  assert.deepEqual(JSON.parse(await f.crypto.decryptVault(pass, JSON.parse(saved[0]))), [...local, remote[1]]);
+  assert.equal(f.localStorage.getItem("ember-vault-conflicts:null"), null);
+  assert.ok(f.addEntry(), "the vault is unlocked");
+});
+
+test("unlock keeps pending copies with a different passphrase or cloud owner", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const pass = "local passphrase";
+  const original = f.crypto.saveVaultBlob(await f.crypto.encryptVault(pass, "[]"), null);
+  const otherPass = JSON.stringify(await f.crypto.encryptVault("other passphrase", "[]"));
+  const otherOwner = JSON.stringify(await f.crypto.encryptVault(pass, "[]"));
+  f.localStorage.setItem("ember-cloud-owner", "other");
+  queueVaultConflict(otherOwner);
+  f.localStorage.setItem("ember-cloud-owner", "user");
+  queueVaultConflict(otherPass);
+
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: pass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+
+  assert.deepEqual(f.toasts, ["vault.unlocked"]);
+  assert.equal(f.crypto.readVaultBlob(), original);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem('ember-vault-conflicts:"user"')), [otherPass]);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem('ember-vault-conflicts:"other"')), [otherOwner]);
+  assert.ok(f.addEntry(), "the vault is unlocked");
+});
+
+test("the create form switches to unlock if cloud ciphertext arrives during encryption", async () => {
+  const f = vaultFixture();
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: "passphrase" } });
+  f.input(f.gate(), "vault.repeatPass").onChange({ target: { value: "passphrase" } });
+  let finishEncrypt, signalEncrypt;
+  const started = new Promise((resolve) => { signalEncrypt = resolve; });
+  f.setEncrypt(() => new Promise((resolve) => {
+    finishEncrypt = resolve;
+    signalEncrypt();
+  }));
+  const creating = f.button(f.gate(), "vault.createVault").onClick();
+  await started;
+  f.localStorage.setItem(f.crypto.VAULT_STORAGE_KEY, "cloud ciphertext");
+  finishEncrypt({ salt: "salt", iv: "iv", data: "local-ciphertext" });
+  await creating;
+  assert.equal(f.crypto.readVaultBlob(), "cloud ciphertext");
+  assert.ok(f.button(f.gate(), "vault.unlock"));
+  assert.ok(!f.toasts.includes("vault.createdRemember"));
+});
+
+test("a vault opened before a cloud replacement cannot save entries over it", async () => {
+  const f = vaultFixture();
+  f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "initial" }, null);
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: "passphrase" } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  f.input(f.addEntry(), "vault.titlePh").onChange({ target: { value: "Stale entry" } });
+  f.input(f.addEntry(), "vault.secretPh").onChange({ target: { value: "secret" } });
+  f.localStorage.setItem(f.crypto.VAULT_STORAGE_KEY, "cloud replacement");
+  await f.button(f.addEntry(), "vault.encryptSave").onClick();
+  assert.equal(f.crypto.readVaultBlob(), "cloud replacement");
+  assert.ok(f.button(f.gate(), "vault.unlock"));
+  assert.ok(!f.toasts.includes("vault.entrySaved"));
+});
+
+test("large vault payloads can be encrypted and decrypted", async () => {
+  const crypto = sourceLoader()("src/lib/crypto.ts");
+  const plaintext = JSON.stringify([{ secret: "ä🔐 data ".repeat(40_000) }]);
+  const blob = await crypto.encryptVault("passphrase", plaintext);
+  assert.equal(await crypto.decryptVault("passphrase", blob), plaintext);
+});
+
+test("failed entry encryption keeps the form inputs and success waits for a completed save", async () => {
+  const f = vaultFixture();
+  const original = f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "initial" }, null);
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: "passphrase" } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+
+  f.input(f.addEntry(), "vault.titlePh").onChange({ target: { value: "My title" } });
+  f.input(f.addEntry(), "vault.secretPh").onChange({ target: { value: "My secret" } });
+  f.setEncrypt(async () => { throw new Error("encryption failed"); });
+  await f.button(f.addEntry(), "vault.encryptSave").onClick();
+  assert.equal(f.input(f.addEntry(), "vault.titlePh").value, "My title");
+  assert.equal(f.input(f.addEntry(), "vault.secretPh").value, "My secret");
+  assert.equal(f.crypto.readVaultBlob(), original);
+  assert.ok(f.toasts.includes("vault.saveFailed"));
+  assert.ok(!f.toasts.includes("vault.entrySaved"));
+
+  let finishEncrypt;
+  f.setEncrypt(() => new Promise((resolve) => { finishEncrypt = resolve; }));
+  const saving = f.button(f.addEntry(), "vault.encryptSave").onClick();
+  assert.ok(!f.toasts.includes("vault.entrySaved"));
+  finishEncrypt({ salt: "salt", iv: "iv", data: "saved" });
+  await saving;
+  assert.ok(f.toasts.includes("vault.entrySaved"));
+  assert.equal(f.input(f.addEntry(), "vault.secretPh").value, "");
+});
+
+test("vault-only writes schedule a cloud upload with the encrypted blob", async () => {
+  const f = syncFixture({ family: false });
+  const cleanup = f.setup();
+  await f.run(0);
+  const before = f.uploads.length;
+  const saved = f.crypto.saveVaultBlob({ salt: "salt", iv: "iv", data: "ciphertext" }, null);
+  assert.equal(f.uploads.length, before);
+  await f.run(2500);
+  assert.equal(f.uploads.length, before + 1);
+  assert.equal(f.uploads.at(-1).data.vaultBlob, saved);
+  cleanup();
+});
+
+test("inbox acknowledgement waits for durable storage and retry is idempotent after restart", async () => {
+  const localStorage = storage();
+  const write = localStorage.setItem;
+  let failWrite = false;
+  localStorage.setItem = (key, value) => {
+    if (key === "ember-os" && failWrite) throw new Error("storage full");
+    write(key, value);
+  };
+  const f = syncFixture({ localStorage });
+  failWrite = true;
+  let savedAtAck;
+  f.setAcknowledge(async () => {
+    savedAtAck = JSON.parse(localStorage.getItem("ember-os")).state;
+    throw new Error("tab closes before acknowledgement finishes");
+  });
+  const cleanup = f.setup();
+  await f.run(0);
+  assert.equal(f.acknowledgements.length, 0);
+  failWrite = false;
+  await f.api.cloudSyncNow();
+  assert.equal(savedAtAck.tasks[0].sharedId, "family-task");
+  assert.equal(savedAtAck.importedInboxIds["family-task"], true);
+  cleanup();
+
+  const reopened = syncFixture({ localStorage });
+  const reopenCleanup = reopened.setup();
+  await reopened.run(0);
+  assert.equal(reopened.acknowledgements.length, 1);
+  assert.equal(reopened.state.tasks.filter((task) => task.sharedId === "family-task").length, 1);
+  reopenCleanup();
 });
 
 for (const method of ["updateTask", "moveTask"]) {
@@ -1354,4 +1826,492 @@ test("pet: the bowl's kibble is not culled away while the bowl is full", () => {
   const bounds = src.indexOf("this.kibble.computeBoundingSphere()");
   const empty = src.indexOf("this.kibble.count = 0");
   assert.ok(bounds > 0 && empty > bounds, "kibble bounds must be taken from the full bowl, before it is emptied");
+});
+
+const supabaseEnv = {
+  NEXT_PUBLIC_SUPABASE_URL: "https://project.example",
+  NEXT_PUBLIC_SUPABASE_ANON_KEY: "anon",
+};
+
+function post(body, token) {
+  return new Request("https://ember.example/api", {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify(body),
+  });
+}
+
+test("H6: the shared push sender only contacts approved HTTPS services", async () => {
+  const requests = [];
+  let statusCode;
+  const { sendPush } = sourceLoader({
+    "web-push": { default: {
+      setVapidDetails() {},
+      sendNotification: async ({ endpoint }) => {
+        requests.push(endpoint);
+        if (statusCode) throw { statusCode };
+      },
+    } },
+  }, { process: { env: {} }, URL, console: { error() {} } })("src/lib/server/push.ts");
+  const send = (endpoint) => sendPush({ endpoint, p256dh: "key", auth: "secret" }, { title: "Test" });
+
+  const allowed = [
+    "https://fcm.googleapis.com/push",
+    "https://updates.push.services.mozilla.com/push",
+    "https://web.push.apple.com/push",
+    "https://wns.notify.windows.com/push",
+  ];
+  for (const url of allowed) assert.equal(await send(url), "sent");
+  for (const url of [
+    "not a URL",
+    "http://fcm.googleapis.com/push",
+    "https://localhost/push",
+    "https://fcm.googleapis.com:8080/push",
+    "https://fcm.googleapis.com.example/push",
+    "https://notpush.apple.com/push",
+    "https://push.apple.com/push",
+    "https://.push.apple.com/push",
+    "https://notify.windows.com.example/push",
+    "https://fcm.googleapis.com@example.test/push",
+    "https://user@fcm.googleapis.com/push",
+  ]) assert.equal(await send(url), "failed", url);
+  assert.deepEqual(requests, allowed);
+  for (const status of [404, 410, 503]) {
+    statusCode = status;
+    assert.equal(await send(allowed[0]), status === 503 ? "failed" : "gone");
+  }
+});
+
+test("H6: test push requires a verified token and uses only the user's stored keys", async () => {
+  const target = { endpoint: "https://fcm.googleapis.com/device", p256dh: "stored-key", auth: "stored-auth" };
+  const rows = [{ ...target, user_id: "alice" }];
+  const sent = [];
+  const load = sourceLoader({
+    "server-only": {},
+    "@supabase/supabase-js": {
+      createClient: (_url, _key, options) => ({
+        auth: { getUser: async (token) => {
+          assert.equal(options.global.headers.Authorization, `Bearer ${token}`);
+          return { data: { user: token === "alice" || token === "bob" ? { id: token } : null } };
+        } },
+        from: (table) => {
+          assert.equal(table, "push_subscriptions");
+          let matches = rows;
+          return {
+            select() { return this; },
+            eq(column, value) { matches = matches.filter((row) => row[column] === value); return this; },
+            async maybeSingle() { return { data: matches[0] ?? null }; },
+          };
+        },
+      }),
+    },
+    "@/lib/server/push": { pushReady: () => true, sendPush: async (row) => { sent.push(row); return "sent"; } },
+  }, { process: { env: supabaseEnv } });
+  const { POST } = load("src/app/api/push/test/route.ts");
+  const body = { endpoint: target.endpoint, keys: { p256dh: "spoofed" } };
+  assert.equal((await POST(post(body))).status, 401);
+  assert.equal((await POST(post(body, "invalid"))).status, 401);
+  assert.equal((await POST(post(body, "bob"))).status, 404);
+  assert.deepEqual(sent, []);
+  assert.equal((await POST(post(body, "alice"))).status, 200);
+  assert.equal(sent[0].p256dh, target.p256dh);
+  assert.equal(sent[0].auth, target.auth);
+});
+
+test("M4: each AI POST verifies the token, limits the verified user and allows local mode", async () => {
+  let now = Date.UTC(2026, 11, 4);
+  const env = { ...supabaseEnv, ANTHROPIC_API_KEY: "configured" };
+  let calls = 0;
+  const reply = (text) => async () => { calls++; return { content: [{ type: "text", text }] }; };
+  const load = sourceLoader({
+    "server-only": {},
+    "@anthropic-ai/sdk": { default: class {
+      messages = { create: reply("Test response") };
+      beta = { messages: { create: reply('{"items":[]}') } };
+    } },
+    "@supabase/supabase-js": {
+      createClient: () => ({ auth: { getUser: async (token) => {
+        const id = { alice: "u1", "alice-refreshed": "u1", bob: "u2" }[token];
+        return { data: { user: id ? { id } : null } };
+      } } }),
+    },
+    "./cloud": { supabase: async () => ({ auth: { getSession: async () => ({ data: { session: { access_token: "alice" } } }) } }) },
+  }, { process: { env }, Date: class extends Date { static now() { return now; } } });
+  const routes = [
+    [load("src/app/api/ai/route.ts"), { kind: "summarize", body: "Mail" }],
+    [load("src/app/api/ai/briefing/route.ts"), { lang: "en" }],
+    [load("src/app/api/ai/nutrition/route.ts"), { text: "Toast" }],
+  ];
+  const { authenticatedJsonHeaders } = load("src/lib/auth-headers.ts");
+  assert.equal((await authenticatedJsonHeaders()).Authorization, "Bearer alice");
+  for (const [route, body] of routes) {
+    const denied = await route.POST(post(body));
+    assert.equal(denied.status, 401);
+    assert.deepEqual(await denied.json(), { error: "unauthorized", message: "Sign in to use AI." });
+    assert.equal((await route.POST(post(body, "invalid"))).status, 401);
+  }
+  assert.equal(calls, 0);
+  for (let i = 0; i < 10; i++) {
+    const [route, body] = routes[i % routes.length];
+    assert.equal((await route.POST(post(body, "alice"))).status, 200);
+  }
+  for (const [route, body] of routes) {
+    const limited = await route.POST(post(body, "alice-refreshed"));
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).error, "rate_limited");
+    assert.equal(limited.headers.get("Retry-After"), "60");
+  }
+  assert.equal(calls, 10);
+
+  const [mail, body] = routes[0];
+  assert.equal((await mail.POST(post(body, "bob"))).status, 200);
+  now += 60_000;
+  assert.equal((await mail.POST(post(body, "alice"))).status, 200);
+
+  delete env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const misconfigured = await mail.POST(post(body));
+  assert.equal(misconfigured.status, 503);
+  assert.equal((await misconfigured.json()).error, "auth_not_configured");
+  delete env.NEXT_PUBLIC_SUPABASE_URL;
+  for (const [route, payload] of routes) {
+    assert.equal((await route.POST(post(payload))).status, 200);
+  }
+});
+
+test("M3: callback exchanges only a fresh matching bank state and consumes it on success", async () => {
+  const now = Date.UTC(2026, 11, 4, 12);
+  let cookie;
+  let calls = 0;
+  const load = sourceLoader({
+    "server-only": {},
+    "node:crypto": { sign: () => Buffer.from("signature") },
+    "./session": {
+      BANK_SESSION: "bank",
+      appUrl: () => "https://ember.example",
+      readSession: async () => cookie,
+      writeSession: async (_name, data) => { cookie = JSON.parse(JSON.stringify(data)); },
+    },
+    "@/lib/server/session": { appUrl: () => "https://ember.example" },
+  }, {
+    Buffer, URL, Date: class extends Date { static now() { return now; } },
+    process: { env: { ENABLEBANKING_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----" } },
+    fetch: async (url, req) => {
+      assert.match(url, /\/sessions$/);
+      assert.equal(JSON.parse(req.body).code, "bank-code");
+      calls++;
+      return Response.json({ session_id: "linked", accounts: [{ uid: "account" }] });
+    },
+  });
+  const { GET } = load("src/app/api/bank/callback/route.ts");
+  const callback = async (query) => new URL((await GET(new Request(
+    `https://ember.example/api/bank/callback?code=bank-code${query}`,
+  ))).headers.get("location")).searchParams;
+  const refused = "bank_link_not_authorized";
+  assert.equal((await callback("&state=expected")).get("error"), refused);
+  cookie = { state: "expected", linked: false, connectedAt: new Date(now - 900_000).toISOString() };
+  assert.equal((await callback("&state=expected")).get("error"), refused);
+  cookie.connectedAt = new Date(now).toISOString();
+  assert.equal((await callback("")).get("error"), refused);
+  assert.equal((await callback("&state=wrong")).get("error"), refused);
+  assert.equal(calls, 0);
+  assert.equal(cookie.state, "expected");
+  assert.equal((await callback("&state=expected")).get("connected"), "bank");
+  assert.equal(cookie.state, undefined);
+  assert.equal(cookie.sessionId, "linked");
+  assert.equal((await callback("&state=expected")).get("error"), refused);
+  assert.equal(calls, 1);
+});
+
+test("M7: event reminders cross midnight for future and just-past occurrences", () => {
+  const { dayNumber, planNotifications } = sourceLoader()("src/lib/server/reminders.ts");
+  const prefs = { eventReminders: true };
+  const events = [
+    { id: "early", date: "2027-01-01", start: 10, recurrence: "none", reminder: 30 },
+    { id: "weekly", date: "2026-12-25", start: 13 * 60, recurrence: "weekly", reminder: 1440 },
+    { id: "late", date: "2026-12-31", start: 1435, recurrence: "daily", reminder: 0 },
+  ];
+  const keys = (date, minutes) => Array.from(planNotifications({ events }, prefs, {
+    date, minutes, scalar: dayNumber(date) * 1440 + minutes,
+  }), ({ key }) => key);
+  assert.deepEqual(keys("2026-12-31", 779), []);
+  assert.deepEqual(keys("2026-12-31", 780), ["evtrem-weekly-2027-01-01"]);
+  assert.deepEqual(keys("2026-12-31", 1419), ["evtrem-weekly-2027-01-01"]);
+  assert.deepEqual(keys("2026-12-31", 1420), ["evtrem-early-2027-01-01", "evtrem-weekly-2027-01-01"]);
+  assert.deepEqual(keys("2027-01-01", 5), [
+    "evtrem-late-2026-12-31", "evtrem-early-2027-01-01", "evtrem-weekly-2027-01-01",
+  ]);
+  assert.ok(!keys("2027-01-01", 11).includes("evtrem-late-2026-12-31"));
+});
+
+test("M8: only undefined event reminders default to 30 minutes", () => {
+  const { dayNumber, planNotifications } = sourceLoader()("src/lib/server/reminders.ts");
+  const date = "2026-12-04";
+  const event = { date, start: 600, recurrence: "none" };
+  const events = [
+    { ...event, id: "none", reminder: null },
+    { ...event, id: "legacy" },
+    { ...event, id: "at-start", reminder: 0 },
+  ];
+  const keys = (minutes) => Array.from(planNotifications({ events }, { eventReminders: true }, {
+    date, minutes, scalar: dayNumber(date) * 1440 + minutes,
+  }), ({ key }) => key);
+  assert.deepEqual(keys(569), []);
+  assert.deepEqual(keys(570), [`evtrem-legacy-${date}`]);
+  assert.deepEqual(keys(600), [`evtrem-legacy-${date}`, `evtrem-at-start-${date}`]);
+});
+
+test("M9: the cron retries a failed device, keeps successes and removes expired subscriptions", async () => {
+  let devices = ["ok"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" }));
+  const sent = [];
+  const ledger = new Map();
+  let release;
+  const paused = new Promise((resolve) => { release = resolve; });
+  let begin;
+  const sending = new Promise((resolve) => { begin = resolve; });
+  const sb = {
+    rpc: async (name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) => {
+      assert.equal(name, "claim_push_delivery");
+      assert.equal(p_user_id, "u");
+      assert.equal(p_notification_key, "reminder");
+      if (ledger.has(p_delivery_key)) return { data: false };
+      ledger.set(p_delivery_key, { claim_id: p_claim_id, sent_at: null });
+      return { data: true };
+    },
+    from(table) {
+      let finish, key;
+      return {
+        select: () => table === "push_subscriptions" ? { data: devices } : {
+          in: async () => ({ data: [{ user_id: "u", data: {} }] }),
+        },
+        update(row) { finish = () => ledger.set(key, row); return this; },
+        delete() { finish = () => ledger.delete(key); return this; },
+        eq(column, value) {
+          if (table === "push_subscriptions" && column === "endpoint") {
+            devices = devices.filter((device) => device.endpoint !== value);
+            return {};
+          }
+          if (column === "key") key = value;
+          if (column === "claim_id") {
+            assert.equal(ledger.get(key)?.claim_id, value);
+            assert.equal(ledger.get(key).sent_at, null);
+            finish();
+            return {};
+          }
+          return this;
+        },
+        or: async () => ({}),
+      };
+    },
+  };
+  const { GET } = sourceLoader({
+    "@supabase/supabase-js": { createClient: () => sb },
+    "@/lib/server/reminders": { dayNumber: () => 0, planNotifications: () => [{ key: "reminder" }] },
+    "@/lib/server/push": { pushReady: () => true, sendPush: async ({ endpoint }) => {
+      sent.push(endpoint);
+      if (endpoint === "ok") { begin(); await paused; }
+      if (endpoint === "gone") return "gone";
+      if (endpoint === "retry" && sent.filter((value) => value === "retry").length === 1) return "failed";
+      return "sent";
+    } },
+  }, { process: { env: { ...supabaseEnv, CRON_SECRET: "secret", SUPABASE_SERVICE_ROLE_KEY: "service" } } })(
+    "src/app/api/cron/push/route.ts",
+  );
+  const run = async () => (await GET(new Request("https://ember.example/api/cron/push", {
+    headers: { Authorization: "Bearer secret" },
+  }))).json();
+  const first = run();
+  await sending;
+  assert.equal(ledger.size, 1);
+  assert.equal([...ledger.values()][0].sent_at, null);
+  assert.equal((await run()).sent, 0, "overlapping run skips the in-flight delivery");
+  release();
+  assert.equal((await first).sent, 1);
+  devices.push(...["retry", "gone"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" })));
+  assert.equal((await run()).sent, 0, "transient failure and cleanup do not count as deliveries");
+  assert.equal((await run()).sent, 1, "next run retries the failed device");
+  assert.equal((await run()).sent, 0, "recorded successes do not send again");
+  assert.deepEqual(sent, ["ok", "retry", "gone", "retry"]);
+  assert.deepEqual(devices.map(({ endpoint }) => endpoint), ["ok", "retry"]);
+  assert.ok([...ledger.values()].every(({ sent_at }) => sent_at));
+});
+
+test("M10: the Settings sync runner reports the bank hook's failure", async () => {
+  let runAll;
+  let syncStates;
+  const toasts = [];
+  let accountsOk = false;
+  const Button = Symbol("Button");
+  const jsx = (type, props) => {
+    if (type === Button) runAll = props.onClick;
+    return null;
+  };
+  const localStorage = storage();
+  const useApi = (url) => ({ data: { connected: url === "/api/bank/status" } });
+  const load = sourceLoader({
+    react: { useCallback: (fn) => fn, useEffect() {}, useState: (initial) => [
+      initial, (next) => {
+        if (initial && Object.keys(initial).length === 0 && typeof initial === "object") {
+          syncStates = typeof next === "function" ? next(syncStates) : next;
+        }
+      },
+    ] },
+    "react/jsx-runtime": { jsx, jsxs: jsx },
+    "framer-motion": { motion: { span: "span", ul: "ul" } },
+    "@/lib/motion": { DURATION: { fast: 0 } },
+    "@/components/ui/Button": { Button },
+    "@/components/ui/toast": { toast: (...args) => toasts.push(args) },
+    "@/hooks/useApi": { useApi },
+    "./useApi": { useApi },
+    "@/hooks/useCloudSync": { useCloudStatus: () => ({}) },
+    "@/lib/i18n": { useT: () => (key) => key, useLang: () => "en" },
+    "@/lib/dates": {},
+    "@/lib/store": {},
+  }, {
+    localStorage,
+    fetch: async (url) => url.endsWith("/accounts")
+      ? Response.json(accountsOk ? { accounts: [] } : { error: "bank unavailable" }, { status: accountsOk ? 200 : 502 })
+      : Response.json({ transactions: [], subscriptions: [], syncedAt: "now" }),
+  });
+  const { DataSync } = load("src/components/settings/DataSync.tsx");
+  DataSync();
+  await runAll();
+  assert.equal(syncStates.bank.state, "error");
+  assert.equal(syncStates.bank.detail, "bank unavailable");
+  assert.equal(localStorage.getItem("ember-sync-bank"), null);
+  assert.equal(toasts[0][1], "error");
+
+  accountsOk = true;
+  await runAll();
+  assert.equal(syncStates.bank.state, "done");
+  assert.ok(localStorage.getItem("ember-sync-bank"));
+  assert.equal(toasts[1][1], "success");
+});
+
+test("M5: Finanzguru parses quoted amounts by value and uses file evidence for ambiguous separators", () => {
+  const { parseDelimited, parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
+  const imported = parseImport(parseDelimited([
+    "Date,Amount",
+    '2026-01-01,"1,234.56"',
+    '2026-01-02,"-1.234,56 €"',
+    '2026-01-03,"12,5"',
+    '2026-01-04,"1,234,567.89"',
+    '2026-01-05,"1,234"',
+    '2026-01-06,"1.234"',
+    '2026-01-07,"12,34.56"',
+    '2026-01-08,"1.23.456"',
+  ].join("\n")));
+  assert.deepEqual(Array.from(imported.rows, (r) => r.amount), [1234.56, 1234.56, 12.5, 1234567.89, 1.23, 1234]);
+  assert.equal(imported.rows[1].kind, "expense");
+  assert.equal(imported.skipped, 2);
+
+  const english = parseImport(parseDelimited('Date,Amount\n2026-01-01,"1,234.56"\n2026-01-02,"1,234"\n2026-01-03,1.234'));
+  assert.deepEqual(Array.from(english.rows, (r) => r.amount), [1234.56, 1234, 1.23]);
+});
+
+test("M6: same-day tasks keep the intended day through short months", () => {
+  const load = sourceLoader({}, { window: {} });
+  const { useEmber } = load("src/lib/store.ts");
+  const { nextOccurrence } = load("src/lib/recurrence.ts");
+  const repeat = { freq: "monthly", interval: 1, monthly: { mode: "day" } };
+  assert.equal(nextOccurrence(repeat, "2027-02-28").date, "2027-03-28");
+
+  const state = () => useEmber.getState();
+  state().addTask({ title: "Month end", due: "2027-01-31", repeat });
+  for (const due of ["2027-02-28", "2027-03-31", "2027-04-30"]) {
+    const current = state().tasks.find((t) => t.status === "todo");
+    state().updateTask(current.id, { status: "done" });
+    const next = state().tasks.find((t) => t.status === "todo");
+    assert.equal(next.due, due);
+    assert.equal(next.repeat.monthly.day, 31);
+  }
+});
+
+test("L1: quick-add reads dotted times without consuming them as dates", () => {
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 4, 12]));
+    }
+  }
+  const { parseQuickTask } = sourceLoader({}, { Date: FixedDate })("src/lib/nlp.ts");
+  const task = parseQuickTask("Call 14.30");
+  assert.deepEqual({ ...task }, { title: "Call", due: "2026-12-04", time: "14:30" });
+  for (const token of ["14.3.", "14.03.2027"]) {
+    const dated = parseQuickTask(`Call ${token}`);
+    assert.deepEqual({ ...dated }, { title: "Call", due: "2027-03-14", time: undefined });
+  }
+  assert.equal(parseQuickTask("Call 31.04.2027").due, undefined);
+});
+
+test("L2: moving an exam earlier pulls existing cards into due counts and sessions", () => {
+  const load = sourceLoader({}, { window: {} });
+  const { useEmber } = load("src/lib/store.ts");
+  const { buildSession, packStats } = load("src/lib/learn/srs.ts");
+  const pack = { id: "test-pack", examDate: "2027-01-20", cards: [{ id: "card" }], quiz: [] };
+  const state = () => useEmber.getState();
+  const key = "test-pack:card";
+  useEmber.setState({ learn: {
+    ...state().learn,
+    cards: { [key]: { due: "2027-01-25", last: "2027-01-01", interval: 24, reps: 3, lapses: 0, ease: 2.5 } },
+  } });
+  const check = (today, count) => {
+    assert.equal(packStats(pack, state().learn, today).due, count);
+    assert.deepEqual(Array.from(buildSession([pack], state().learn, today), (item) => item.card.id), count ? ["card"] : []);
+  };
+
+  check("2027-01-09", 0);
+  state().setLearnExam(pack.id, "2027-01-10");
+  check("2027-01-08", 0);
+  check("2027-01-09", 1);
+  assert.equal(state().learn.cards[key].due, "2027-01-25");
+  state().setLearnExam(pack.id, "");
+  check("2027-01-09", 0);
+});
+
+test("the exam cutoff stops pulling a card forward once reviewed on the eve or exam day", () => {
+  const { buildSession, packStats, review } = sourceLoader()("src/lib/learn/srs.ts");
+  const exam = "2027-01-10";
+  const pack = { id: "pack", examDate: exam, cards: [{ id: "card" }], quiz: [] };
+  const before = { due: "2027-01-25", last: "2027-01-01", interval: 24, reps: 3, lapses: 0, ease: 2.5 };
+  const check = (today, card, expectedDue) => {
+    const progress = { exams: {}, quiz: {}, cards: { "pack:card": card } };
+    assert.equal(packStats(pack, progress, today).due, expectedDue);
+    assert.equal(buildSession([pack], progress, today).length, expectedDue);
+  };
+  for (const today of ["2027-01-09", exam]) {
+    check(today, before, 1);
+    check(today, review(before, 2, today, exam), 0);
+    check(today, review(before, 0, today, exam), 1);
+  }
+  check(exam, { ...before, last: "2027-01-09" }, 0);
+});
+
+test("L3: Berlin completions keep their local day when archived", () => {
+  const previousTZ = process.env.TZ;
+  process.env.TZ = "Europe/Berlin";
+  try {
+    let now = Date.parse("2027-01-08T23:30:00.000Z");
+    class FixedDate extends Date {
+      constructor(...args) {
+        super(...(args.length ? args : [now]));
+      }
+      static now() { return now; }
+    }
+    const load = sourceLoader({}, { Date: FixedDate, window: {} });
+    const { completionDayKey, todayKey } = load("src/lib/dates.ts");
+    const { useEmber } = load("src/lib/store.ts");
+    const state = () => useEmber.getState();
+    state().addTask({ title: "After midnight" });
+    state().updateTask(state().tasks[0].id, { status: "done" });
+
+    const liveDay = completionDayKey(state().tasks[0].completedAt);
+    assert.equal(liveDay, "2027-01-09");
+    assert.equal(liveDay, todayKey());
+    assert.equal(completionDayKey("invalid"), undefined);
+    now += 48 * 3_600_000;
+    assert.equal(state().purgeCompletedTasks(), 1);
+    assert.deepEqual({ ...state().completionLog }, { [liveDay]: 1 });
+  } finally {
+    if (previousTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTZ;
+  }
 });

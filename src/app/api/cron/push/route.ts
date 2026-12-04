@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { createHash, randomUUID } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import { pushReady, sendPush } from "@/lib/server/push";
 import { dayNumber, planNotifications } from "@/lib/server/reminders";
@@ -14,8 +15,8 @@ import { DEFAULT_NOTIFICATIONS, type EventItem, type Settings, type Task } from 
  *
  * Matching is CATCH-UP, not a fixed window: a reminder fires on the first run
  * at or after its fire moment (up to a short grace past the due time), so a
- * skipped or delayed run never loses a reminder. `push_log` is a send-once
- * ledger — we claim the row before sending, so nothing is ever sent twice.
+ * skipped or delayed run can still deliver. `push_log` leases each device's
+ * delivery during the send and records it as sent once the service accepts it.
  */
 
 export const maxDuration = 60;
@@ -63,7 +64,7 @@ export async function GET(req: NextRequest) {
   if (!secret || given !== secret) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
-  if (!pushReady() || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+  if (!pushReady() || !process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
     return NextResponse.json({ error: "push not configured" }, { status: 503 });
   }
 
@@ -87,6 +88,7 @@ export async function GET(req: NextRequest) {
   const stateOf = new Map((states as StateRow[] | null)?.map((s) => [s.user_id, s.data]) ?? []);
 
   let sent = 0;
+  let writeFailures = 0;
 
   for (const [userId, devices] of byUser) {
     const state = stateOf.get(userId);
@@ -99,22 +101,48 @@ export async function GET(req: NextRequest) {
     const pending = planNotifications(state, prefs, now);
 
     for (const item of pending) {
-      // claim first: a duplicate key means another run already sent this
-      const { error: claimErr } = await sb.from("push_log").insert({ user_id: userId, key: item.key });
-      if (claimErr) continue;
-
       const payload = { title: item.title, body: item.body, url: item.url, tag: item.tag };
       for (const d of devices) {
-        const result = await sendPush({ endpoint: d.endpoint, p256dh: d.p256dh, auth: d.auth }, payload);
+        const key = "delivery-" + createHash("sha256").update(JSON.stringify([item.key, d.endpoint])).digest("hex");
+        const claimId = randomUUID();
+        const { data: claimed, error: claimErr } = await sb.rpc("claim_push_delivery", {
+          p_user_id: userId,
+          p_notification_key: item.key,
+          p_delivery_key: key,
+          p_claim_id: claimId,
+        });
+        if (claimErr) {
+          console.error("[push] claim failed", claimErr.code);
+          return NextResponse.json({ error: "push ledger unavailable", sent }, { status: 500 });
+        }
+        if (!claimed) continue;
+
+        const result = await sendPush(d, payload);
+        if (result === "gone") {
+          const { error } = await sb.from("push_subscriptions").delete().eq("user_id", userId).eq("endpoint", d.endpoint);
+          if (error) writeFailures++;
+        }
+
         if (result === "sent") sent++;
-        if (result === "gone") await sb.from("push_subscriptions").delete().eq("endpoint", d.endpoint);
+        const ledger = sb.from("push_log");
+        const finish = result === "sent"
+          ? ledger.update({ sent_at: new Date().toISOString(), claim_id: null, claim_until: null })
+          : ledger.delete();
+        const { error } = await finish.eq("user_id", userId).eq("key", key).eq("claim_id", claimId);
+        if (error) {
+          console.error("[push] could not finish delivery claim", error.code);
+          writeFailures++;
+        }
       }
     }
   }
 
   // opportunistic housekeeping: drop ledger rows older than 3 days
   const cutoff = new Date(Date.now() - 3 * 86_400_000).toISOString();
-  await sb.from("push_log").delete().lt("sent_at", cutoff);
+  await sb.from("push_log").delete().or(`sent_at.lt.${cutoff},claim_until.lt.${cutoff}`);
 
+  if (writeFailures) {
+    return NextResponse.json({ error: "push records could not be updated", users: byUser.size, sent }, { status: 500 });
+  }
   return NextResponse.json({ users: byUser.size, sent });
 }

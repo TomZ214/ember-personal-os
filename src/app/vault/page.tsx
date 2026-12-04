@@ -6,7 +6,8 @@ import { SHAKE, SPRING, tile, withFade } from "@/lib/motion";
 import {
   Copy, CreditCard, Eye, EyeOff, KeyRound, Lock, LockOpen, Plus, ShieldCheck, StickyNote, Trash2,
 } from "lucide-react";
-import { decryptVault, deriveMediaKey, encryptVault, loadVaultBlob, saveVaultBlob } from "@/lib/crypto";
+import { decryptVault, deriveMediaKey, encryptVault, readVaultBlob, saveVaultBlob, VaultChangedError, type VaultBlob } from "@/lib/crypto";
+import { mergeVaultConflicts } from "@/lib/vaultConflicts";
 import { useT } from "@/lib/i18n";
 import type { VaultEntry } from "@/lib/types";
 import { MediaGallery } from "@/components/vault/MediaGallery";
@@ -26,21 +27,36 @@ export default function VaultPage() {
   const t = useT();
   const [entries, setEntries] = useState<VaultEntry[] | null>(null); // null = locked
   const [passphrase, setPassphrase] = useState<string | null>(null);
+  const [openedBlob, setOpenedBlob] = useState<string | null>(null);
   const [mediaKey, setMediaKey] = useState<CryptoKey | null>(null);
   const [cat, setCat] = useState<VaultEntry["category"] | "all" | "media">("all");
   const [adding, setAdding] = useState(false);
 
-  const persist = async (next: VaultEntry[], pass: string) => {
-    saveVaultBlob(await encryptVault(pass, JSON.stringify(next)));
-    setEntries(next);
-  };
-
   const lock = () => {
     setEntries(null);
     setPassphrase(null);
+    setOpenedBlob(null);
     setMediaKey(null);
+    setAdding(false);
     setCat("all");
     toast(t("vault.locked"), "info");
+  };
+
+  const persist = async (next: VaultEntry[], pass: string) => {
+    try {
+      if (readVaultBlob() !== openedBlob) throw new VaultChangedError();
+      const blob = await encryptVault(pass, JSON.stringify(next));
+      setOpenedBlob(saveVaultBlob(blob, openedBlob));
+      setEntries(next);
+      return true;
+    } catch (error) {
+      if (error instanceof VaultChangedError) {
+        // another device changed the vault: unlock again to see its version
+        lock();
+        toast(t("vault.changedElsewhere"), "error");
+      } else toast(t("vault.saveFailed"), "error");
+      return false;
+    }
   };
 
   return (
@@ -61,7 +77,7 @@ export default function VaultPage() {
       />
 
       {entries === null ? (
-        <Gate onUnlock={(list, pass, mkey) => { setEntries(list); setPassphrase(pass); setMediaKey(mkey); }} />
+        <Gate onUnlock={(list, pass, mkey, raw) => { setEntries(list); setPassphrase(pass); setMediaKey(mkey); setOpenedBlob(raw); }} />
       ) : (
         <>
           <div className="mb-4 flex flex-wrap gap-2">
@@ -102,7 +118,7 @@ export default function VaultPage() {
           <AddEntry
             open={adding}
             onClose={() => setAdding(false)}
-            onAdd={(entry) => passphrase && persist([entry, ...entries], passphrase)}
+            onAdd={async (entry) => !!passphrase && persist([entry, ...entries], passphrase)}
           />
         </>
       )}
@@ -123,38 +139,45 @@ function CatChip({ label, active, onClick }: { label: string; active: boolean; o
 
 /* ---------- gate: create or unlock ---------- */
 
-function Gate({ onUnlock }: { onUnlock: (entries: VaultEntry[], pass: string, mediaKey: CryptoKey) => void }) {
+function Gate({ onUnlock }: { onUnlock: (entries: VaultEntry[], pass: string, mediaKey: CryptoKey, raw: string) => void }) {
   const t = useT();
-  const [exists] = useState(() => typeof window !== "undefined" && !!loadVaultBlob());
+  const [exists, setExists] = useState(() => typeof window !== "undefined" && !!readVaultBlob());
   const [pass, setPass] = useState("");
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   const submit = async () => {
+    if (busy) return;
     setError("");
-    if (pass.length < 6) return setError(t("vault.min6"));
     setBusy(true);
     try {
-      if (exists) {
-        const blob = loadVaultBlob()!;
-        const plain = await decryptVault(pass, blob);
-        onUnlock(JSON.parse(plain) as VaultEntry[], pass, await deriveMediaKey(pass));
-        toast(t("vault.unlocked"));
+      const raw = readVaultBlob();
+      if (exists !== (raw !== null)) {
+        setExists(raw !== null);
+        return;
+      }
+      if (pass.length < 6) return setError(t("vault.min6"));
+      if (raw !== null) {
+        const plain = await decryptVault(pass, JSON.parse(raw) as VaultBlob);
+        const key = await deriveMediaKey(pass);
+        const result = await mergeVaultConflicts(pass, JSON.parse(plain) as VaultEntry[], raw);
+        if (readVaultBlob() !== result.raw) throw new VaultChangedError();
+        onUnlock(result.entries, pass, key, result.raw);
+        toast(t(`vault.${result.status}`), result.status === "saveFailed" ? "error" : "success");
       } else {
-        if (pass !== confirm) {
-          setError(t("vault.passNoMatch"));
-          setBusy(false);
-          return;
-        }
-        saveVaultBlob(await encryptVault(pass, "[]"));
-        onUnlock([], pass, await deriveMediaKey(pass));
+        if (pass !== confirm) return setError(t("vault.passNoMatch"));
+        const key = await deriveMediaKey(pass);
+        const saved = saveVaultBlob(await encryptVault(pass, "[]"), null);
+        onUnlock([], pass, key, saved);
         toast(t("vault.createdRemember"));
       }
-    } catch {
-      setError(t("vault.wrongPass"));
+    } catch (error) {
+      if (error instanceof VaultChangedError) setExists(readVaultBlob() !== null);
+      setError(t(exists && !(error instanceof VaultChangedError) ? "vault.wrongPass" : "vault.saveFailed"));
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
   };
 
   return (
@@ -257,7 +280,7 @@ function EntryCard({ entry, onDelete }: { entry: VaultEntry; onDelete: () => voi
 
 /* ---------- add entry ---------- */
 
-function AddEntry({ open, onClose, onAdd }: { open: boolean; onClose: () => void; onAdd: (e: VaultEntry) => void }) {
+function AddEntry({ open, onClose, onAdd }: { open: boolean; onClose: () => void; onAdd: (e: VaultEntry) => Promise<boolean> }) {
   const t = useT();
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState<VaultEntry["category"]>("logins");
@@ -265,19 +288,26 @@ function AddEntry({ open, onClose, onAdd }: { open: boolean; onClose: () => void
   const [secret, setSecret] = useState("");
   const [url, setUrl] = useState("");
 
-  const save = () => {
-    if (!title.trim() || !secret) return;
-    onAdd({
-      id: crypto.randomUUID(),
-      title: title.trim(),
-      category,
-      username: username.trim(),
-      secret,
-      url: url.trim() || undefined,
-    });
-    toast(t("vault.entrySaved"));
-    setTitle(""); setUsername(""); setSecret(""); setUrl("");
-    onClose();
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    if (saving || !title.trim() || !secret) return;
+    setSaving(true);
+    try {
+      const saved = await onAdd({
+        id: crypto.randomUUID(),
+        title: title.trim(),
+        category,
+        username: username.trim(),
+        secret,
+        url: url.trim() || undefined,
+      });
+      if (!saved) return;
+      toast(t("vault.entrySaved"));
+      setTitle(""); setUsername(""); setSecret(""); setUrl("");
+      onClose();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const generate = () => {
@@ -318,7 +348,7 @@ function AddEntry({ open, onClose, onAdd }: { open: boolean; onClose: () => void
         </label>
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={onClose}>{t("action.cancel")}</Button>
-          <Button variant="primary" onClick={save} disabled={!title.trim() || !secret}>{t("vault.encryptSave")}</Button>
+          <Button variant="primary" onClick={save} disabled={saving || !title.trim() || !secret}>{t("vault.encryptSave")}</Button>
         </div>
       </div>
     </Modal>

@@ -1,3 +1,4 @@
+import { checkAiAccess } from "@/lib/server/ai-access";
 import { NextResponse, type NextRequest } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 
@@ -95,6 +96,9 @@ async function chatgpt(kind: AiRequest["kind"], email: string): Promise<string> 
 /* ---------- route ---------- */
 
 export async function POST(req: NextRequest) {
+  const denied = await checkAiAccess(req);
+  if (denied) return denied;
+
   const active = provider();
   if (!active) {
     return NextResponse.json(

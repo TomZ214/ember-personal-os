@@ -4,6 +4,12 @@ import { de as deLocale } from "date-fns/locale";
 export const dayKey = (d: Date) => format(d, "yyyy-MM-dd");
 export const todayKey = () => dayKey(new Date());
 
+export function completionDayKey(timestamp?: string): string | undefined {
+  if (!timestamp) return undefined;
+  const date = new Date(timestamp);
+  return Number.isFinite(date.getTime()) ? dayKey(date) : undefined;
+}
+
 export function minutesToLabel(min: number): string {
   const h = Math.floor(min / 60);
   const m = min % 60;

@@ -93,14 +93,22 @@ export function parseDate(v: Cell): string | null {
   return date.toISOString().slice(0, 10);
 }
 
-/** "-1.234,56 €" → -1234.56 with a decimal comma; "1,234.56" → 1234.56 without */
+const amountText = (v: Cell) => String(v ?? "").replace(/[\s€]|eur/gi, "").replace(/[−–]/g, "-");
+const commaAmount = /^[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d{1,2})?$/;
+const dotAmount = /^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/;
+const ambiguousAmount = /^[+-]?\d{1,3}[,.]\d{3}$/;
+
+/** Interpret separators per value, using the file convention for a single group of three. */
 export function parseAmount(v: Cell, decimalComma: boolean): number | null {
   if (typeof v === "number") return Number.isFinite(v) ? v : null;
-  let s = String(v ?? "").replace(/[\s €]|eur/gi, "").replace(/[−–]/g, "-");
-  if (!s) return null;
-  s = decimalComma ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, "");
-  if (!/^[+-]?\d+(\.\d+)?$/.test(s)) return null;
-  return Number(s);
+  const s = amountText(v);
+  if (!ambiguousAmount.test(s)) {
+    if (commaAmount.test(s)) decimalComma = true;
+    else if (dotAmount.test(s)) decimalComma = false;
+    else return null;
+  }
+  const amount = Number(decimalComma ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, ""));
+  return Number.isFinite(amount) ? amount : null;
 }
 
 /* ---------------- categories ---------------- */
@@ -179,8 +187,16 @@ export function parseImport(table: Cell[][]): ParsedImport {
 
   const body = table.slice(headerRow + 1);
   const get = (row: Cell[], c: Column) => (cols[c] == null ? "" : row[cols[c]!]);
-  // one decision per file: a comma anywhere in the amount column means German decimals
-  const decimalComma = body.some((r) => typeof get(r, "amount") === "string" && String(get(r, "amount")).includes(","));
+  // Only unambiguous values vote on the convention. Ties favor the German export format.
+  let convention = 0;
+  for (const row of body) {
+    const value = get(row, "amount");
+    if (typeof value !== "string") continue;
+    const s = amountText(value);
+    if (ambiguousAmount.test(s)) continue;
+    convention += Number(commaAmount.test(s)) - Number(dotAmount.test(s));
+  }
+  const decimalComma = convention >= 0;
 
   const rows: ImportedTxn[] = [];
   const accounts = new Set<string>();

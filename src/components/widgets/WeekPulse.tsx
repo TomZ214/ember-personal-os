@@ -3,7 +3,7 @@
 import { subDays, format } from "date-fns";
 import { useEmber } from "@/lib/store";
 import { tint } from "@/lib/tint";
-import { dayKey, todayKey, dfLocale } from "@/lib/dates";
+import { completionDayKey, dayKey, todayKey, dfLocale } from "@/lib/dates";
 import { useLang, useT } from "@/lib/i18n";
 
 /** Last 14 days of completed tasks + habit check-ins as a mini bar chart. */
@@ -19,7 +19,7 @@ export function WeekPulseWidget() {
   const days = Array.from({ length: 14 }, (_, i) => {
     const d = subDays(new Date(), 13 - i);
     const key = dayKey(d);
-    const live = tasks.filter((x) => x.completedAt?.slice(0, 10) === key).length;
+    const live = tasks.filter((x) => completionDayKey(x.completedAt) === key).length;
     const tc = live + (completionLog?.[key] ?? 0);
     const h = habits.filter((x) => x.log[key]).length;
     return { key, label: format(d, "EEEEE", { locale: dfLocale(lang) }), tasks: tc, habits: h, total: tc + h };

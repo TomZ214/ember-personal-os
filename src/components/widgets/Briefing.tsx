@@ -10,6 +10,7 @@ import { useLang, useT } from "@/lib/i18n";
 import { minutesToLabel, todayKey } from "@/lib/dates";
 import { DURATION, EXIT, SPRING, fade, withFade } from "@/lib/motion";
 import { toast } from "@/components/ui/toast";
+import { aiErrorText, authenticatedJsonHeaders } from "@/lib/auth-headers";
 
 /**
  * The daily briefing.
@@ -43,7 +44,7 @@ export function BriefingWidget() {
       const open = tasks.filter((x) => x.status !== "done");
       const res = await fetch("/api/ai/briefing", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await authenticatedJsonHeaders(),
         body: JSON.stringify({
           lang,
           name: settings.userName,
@@ -70,7 +71,7 @@ export function BriefingWidget() {
         }),
       });
       const body = await res.json();
-      if (!res.ok) throw new Error(body.error ?? t("brief.failed"));
+      if (!res.ok) throw new Error(aiErrorText(body, t, t("brief.failed")));
       setBriefing({ date: today, text: body.briefing, createdAt: new Date().toISOString() });
     } catch (e) {
       toast(e instanceof Error ? e.message : t("brief.failed"), "error");

@@ -121,7 +121,7 @@ export function nextOccurrence(rule: RepeatRule, fromDate: string, fromTime?: st
         next = nthWeekdayOfMonth(target, m.nth, m.weekday);
       } else {
         const target = addMonths(from, r.interval);
-        const dom = Math.min(from.getDate(), getDaysInMonth(target));
+        const dom = Math.min(m.day ?? from.getDate(), getDaysInMonth(target));
         next = new Date(target.getFullYear(), target.getMonth(), dom);
       }
       break;

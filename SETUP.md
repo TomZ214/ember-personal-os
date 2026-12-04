@@ -208,6 +208,10 @@ OAuth/bank tokens never leave the device at all).
    [`supabase/schema.sql`](supabase/schema.sql) → **Run**. This creates one
    row-level-secured table — every query is automatically scoped to the
    signed-in user.
+
+   **Already set up and updating?** Run each file in
+   [`supabase/upgrades/`](supabase/upgrades) you haven't run yet, oldest
+   first, before deploying the new version. Each is safe to run twice.
 3. **Project Settings → API** → copy two values into `.env.local`:
 
    ```

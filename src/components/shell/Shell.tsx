@@ -18,6 +18,7 @@ import { Wallpaper } from "./Wallpaper";
 import { Shortcuts } from "./Shortcuts";
 import { BootSequence } from "./BootSequence";
 import { CommandPalette } from "./CommandPalette";
+import { AccountChoice } from "./AccountChoice";
 import { SoundEngine } from "./SoundEngine";
 import { Dock } from "./Dock";
 import { MobileTabs } from "./MobileTabs";
@@ -59,6 +60,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       <Dock />
       <MobileTabs />
       <CommandPalette />
+      <AccountChoice />
       <Shortcuts />
       <Toaster />
       <Celebrations />

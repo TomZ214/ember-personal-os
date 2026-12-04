@@ -2,8 +2,8 @@
  * Lernen: the spaced-repetition plan and the numbers around it. A small
  * SM-2: a card answered right comes back after 1, then 3 days, then its
  * interval times its ease; a card forgotten starts over and comes back the
- * same day. With an Arbeit ahead, every card is due again by the day before
- * it at the latest, so nothing waits until after the exam.
+ * same day. With an Arbeit ahead, cards are due by the day before the exam
+ * unless they have already been reviewed on or after that day.
  *
  * Pure functions on yyyy-MM-dd strings, so the tests can walk through time.
  */
@@ -85,6 +85,15 @@ export function byExam(packs: LearnPack[], progress: LearnProgress, today: strin
   return packs.map((p, i) => ({ p, i })).sort((a, b) => key(a.p).localeCompare(key(b.p)) || a.i - b.i).map(({ p }) => p);
 }
 
+function examCutoff(pack: LearnPack, progress: LearnProgress, today: string): string | undefined {
+  const exam = examOf(pack, progress);
+  return exam && isDay(exam) && exam >= today ? addDays(exam, -1) : undefined;
+}
+
+function effectiveDue(card: CardState, cutoff: string | undefined): string {
+  return cutoff && card.last < cutoff && card.due > cutoff ? cutoff : card.due;
+}
+
 export interface PackStats {
   total: number;
   stages: Record<Stage, number>;
@@ -99,10 +108,11 @@ export interface PackStats {
 export function packStats(pack: LearnPack, progress: LearnProgress, today: string): PackStats {
   const stages: Record<Stage, number> = { neu: 0, lernen: 0, gefestigt: 0, sitzt: 0 };
   let due = 0;
+  const cutoff = examCutoff(pack, progress, today);
   for (const c of pack.cards) {
     const s = progress.cards[cardKey(pack.id, c.id)];
     stages[stageOf(s)] += 1;
-    if (s && s.due <= today) due += 1;
+    if (s && effectiveDue(s, cutoff) <= today) due += 1;
   }
   let quizRight = 0;
   let quizWrong = 0;
@@ -134,10 +144,14 @@ export function buildSession(
   const due: (SessionItem & { at: string })[] = [];
   const unseen: SessionItem[] = [];
   for (const pack of packs) {
+    const cutoff = examCutoff(pack, progress, today);
     for (const card of pack.cards) {
       const s = progress.cards[cardKey(pack.id, card.id)];
       if (!s) unseen.push({ packId: pack.id, card });
-      else if (s.due <= today) due.push({ packId: pack.id, card, at: s.due });
+      else {
+        const at = effectiveDue(s, cutoff);
+        if (at <= today) due.push({ packId: pack.id, card, at });
+      }
     }
   }
   due.sort((a, b) => a.at.localeCompare(b.at));

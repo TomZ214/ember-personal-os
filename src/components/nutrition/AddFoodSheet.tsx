@@ -13,6 +13,7 @@ import {
   type EstimatedItem, type Food, type Macros, type Meal, type Unit,
 } from "@/lib/nutrition";
 import { BUILTIN_FOODS } from "@/lib/nutrition-foods";
+import { aiErrorText, authenticatedJsonHeaders } from "@/lib/auth-headers";
 
 type Tab = "search" | "ai" | "quick" | "custom";
 
@@ -396,12 +397,12 @@ function AiTab({ meal, day, onDone }: { meal: Meal; day: string; onDone: () => v
     try {
       const res = await fetch("/api/ai/nutrition", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await authenticatedJsonHeaders(),
         body: JSON.stringify({ text: text.trim().slice(0, 2000), lang, image: photo ? { data: photo.data, mediaType: "image/jpeg" } : undefined }),
         signal: ctrl.signal,
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(res.status === 429 ? t("nut.aiBusy") : t("nut.aiError"));
+      if (!res.ok) throw new Error(aiErrorText(data, t, res.status === 429 ? t("nut.aiBusy") : t("nut.aiError")));
       const found = cleanEstimate(data);
       if (!found.length) { setError(t("nut.aiNothing")); return; }
       setItems(found.map((it) => ({ ...it, keep: true, amountText: String(it.amount), per100: per100From(it, it.amount) })));
