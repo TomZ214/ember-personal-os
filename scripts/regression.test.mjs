@@ -1380,3 +1380,13 @@ test("learn store: answers move the plan and count for the day, a reset forgets 
   assert.equal(s().learn.goal, 20);
   assert.match(readFileSync(path.join(root, "src/lib/cloud.ts"), "utf8"), /learn: s\.learn/);
 });
+
+test("pet: the bowl's kibble is not culled away while the bowl is full", () => {
+  // three works out an InstancedMesh's culling bounds once, from the
+  // instances shown then; from an empty bowl they were empty, and on an iPad
+  // the full bowl stayed empty
+  const src = readFileSync(path.join(root, "src/components/pet/room.ts"), "utf8");
+  const bounds = src.indexOf("this.kibble.computeBoundingSphere()");
+  const empty = src.indexOf("this.kibble.count = 0");
+  assert.ok(bounds > 0 && empty > bounds, "kibble bounds must be taken from the full bowl, before it is emptied");
+});
