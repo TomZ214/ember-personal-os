@@ -319,9 +319,12 @@ function startEngine(sb: SupabaseClient): () => void {
         const remote = newest && (!pulled || Date.parse(newest.updated_at) > Date.parse(pulled.updated_at))
           ? newest : pulled;
         // Devices synced before the account marker existed: a last-sync stamp
-        // survives only while the same account stays signed in (sign-out used
-        // to clear it), so this device's data already belongs to this account.
-        if (localStorage.getItem(SYNC_OWNER_KEY) === null && localStorage.getItem(LAST_SYNC_KEY) !== null) {
+        // means this device synced with an account that is signed in now
+        // (sign-out used to clear it). It counts as this account's data only
+        // when this account has a cloud row to have synced with; an expired
+        // session followed by a different, empty account goes through the
+        // account question instead.
+        if (localStorage.getItem(SYNC_OWNER_KEY) === null && localStorage.getItem(LAST_SYNC_KEY) !== null && remote) {
           localStorage.setItem(SYNC_OWNER_KEY, uid);
         }
         const owner = localStorage.getItem(SYNC_OWNER_KEY);

@@ -29,6 +29,7 @@ import { Input, Select } from "@/components/ui/inputs";
 import { PageHeader } from "@/components/ui/misc";
 import { toast } from "@/components/ui/toast";
 import { Switch } from "@/components/ui/Switch";
+import { reopenAccountChoice } from "@/components/shell/AccountChoice";
 
 export default function ConnectionsPage() {
   return (
@@ -557,7 +558,7 @@ function CloudCard() {
         </div>
         {cloud.signedIn && (
           <div className="flex gap-2">
-            <Button size="sm" onClick={() => cloudSyncNow()} disabled={cloud.syncing}>
+            <Button size="sm" onClick={() => (cloud.accountChoice ? reopenAccountChoice() : cloudSyncNow())} disabled={cloud.syncing}>
               {cloud.syncing ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
               {t("conn.syncNow")}
             </Button>
@@ -567,6 +568,13 @@ function CloudCard() {
           </div>
         )}
       </div>
+
+      {cloud.signedIn && cloud.accountChoice && (
+        <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-warning/20 bg-warning/[0.06] px-4 py-3">
+          <p className="min-w-0 flex-1 text-[13px] leading-relaxed text-muted">{t("acct.pending")}</p>
+          <Button size="sm" variant="primary" onClick={reopenAccountChoice}>{t("acct.chooseNow")}</Button>
+        </div>
+      )}
 
       {cloud.configured && !cloud.signedIn && !cloud.authLoading && (
         <div className="mt-4 border-t border-white/[0.06] pt-4">

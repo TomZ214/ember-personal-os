@@ -1,11 +1,17 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CloudUpload, RotateCcw } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { keepLocalData, startFresh, useCloudStatus } from "@/hooks/useCloudSync";
 import { useT } from "@/lib/i18n";
+
+/** asks the account question again after "Later" (Settings, Connections) */
+export const ACCOUNT_CHOICE_EVENT = "ember:account-choice";
+export function reopenAccountChoice() {
+  window.dispatchEvent(new Event(ACCOUNT_CHOICE_EVENT));
+}
 
 /**
  * Asked when someone signs in and this device holds data that belongs to a
@@ -16,8 +22,23 @@ export function AccountChoice() {
   const t = useT();
   const choice = useCloudStatus((s) => s.accountChoice);
   const [busy, setBusy] = useState(false);
-  // "later" hides it for this account until the next sign-in or reload
+  const signedIn = useCloudStatus((s) => s.signedIn);
+  // "Later" hides it for this account until it is reopened from Settings,
+  // the account signs out, or the page reloads
   const [later, setLater] = useState<string | null>(null);
+
+  useEffect(() => {
+    const reopen = () => setLater(null);
+    window.addEventListener(ACCOUNT_CHOICE_EVENT, reopen);
+    return () => window.removeEventListener(ACCOUNT_CHOICE_EVENT, reopen);
+  }, []);
+
+  // signing out forgets "Later": the next sign-in asks again
+  const [wasSignedIn, setWasSignedIn] = useState(signedIn);
+  if (signedIn !== wasSignedIn) {
+    setWasSignedIn(signedIn);
+    if (!signedIn) setLater(null);
+  }
 
   if (!choice || later === choice.accountId) return null;
   const fromAccount = choice.previousAccountId !== null;
