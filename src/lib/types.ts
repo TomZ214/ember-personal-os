@@ -192,7 +192,10 @@ export interface VaultEntry {
   username: string;
   secret: string; // only ever held decrypted in memory
   url?: string;
+  updatedAt?: string;
 }
+
+export type VaultRecord = VaultEntry | { id: string; deletedAt: string };
 
 /** monthly spending limits, keyed by the category names the bank data uses */
 export type Budgets = Record<string, number>;

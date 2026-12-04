@@ -217,7 +217,7 @@ create policy "own subs: update" on public.push_subscriptions
 create policy "own subs: delete" on public.push_subscriptions
   for delete using (auth.uid() = user_id);
 
--- send-once ledger: the cron runs every 15 min, this stops repeat pings.
+-- send-once ledger: the cron runs every 2 min, this stops repeat pings.
 -- key looks like 'digest-2026-07-15' or 'event-<id>-2026-07-15'
 create table if not exists public.push_log (
   user_id uuid not null references auth.users (id) on delete cascade,

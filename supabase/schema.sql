@@ -1,7 +1,7 @@
 -- Ember cloud sync — run this once in Supabase: SQL Editor → New query → Run.
 --
 -- One row per user holding the syncable snapshot (tasks, events, notes,
--- habits, goals, finance, contacts, mails, settings, encrypted vault blob).
+-- habits, goals, finance, mails, settings, encrypted vault blob).
 -- Row-level security guarantees every query is scoped to auth.uid() —
 -- no user can ever read or write another user's row.
 
@@ -264,8 +264,10 @@ alter table public.push_log alter column sent_at drop not null;
 alter table public.push_log add column if not exists claim_id uuid;
 alter table public.push_log add column if not exists claim_until timestamptz;
 
--- Atomically reserve an unsent delivery. A lease outlives one cron invocation
--- and lets a later run recover if that invocation stopped before finishing.
+-- Reserve the delivery before the external request. A crash or a failed
+-- finish write cannot tell us whether the push service accepted it. Keep the
+-- reservation in that case and let only a confirmed failure release its claim.
+-- Existing rows with an expiring claim also have an uncertain outcome.
 create or replace function public.claim_push_delivery(
   p_user_id uuid, p_notification_key text, p_delivery_key text, p_claim_id uuid
 ) returns boolean
@@ -273,18 +275,71 @@ language plpgsql
 set search_path = ''
 as $$
 begin
-  insert into public.push_log as log (user_id, key, sent_at, claim_id, claim_until)
-  select p_user_id, p_delivery_key, null, p_claim_id, now() + interval '2 minutes'
+  insert into public.push_log (user_id, key, sent_at, claim_id)
+  select p_user_id, p_delivery_key, now(), p_claim_id
   where not exists (
     select 1 from public.push_log
     where user_id = p_user_id and key = p_notification_key
   )
-  on conflict (user_id, key) do update
-    set claim_id = excluded.claim_id, claim_until = excluded.claim_until
-    where log.sent_at is null and log.claim_until <= now();
+  on conflict (user_id, key) do nothing;
   return found;
 end;
 $$;
 
 revoke execute on function public.claim_push_delivery(uuid, text, text, uuid) from public, anon, authenticated;
 grant execute on function public.claim_push_delivery(uuid, text, text, uuid) to service_role;
+
+begin;
+
+create table if not exists public.ai_rate_limits (
+  user_id uuid not null references auth.users (id) on delete cascade,
+  window_start timestamptz not null,
+  count integer not null,
+  primary key (user_id, window_start)
+);
+
+alter table public.ai_rate_limits enable row level security;
+revoke all on table public.ai_rate_limits from public, anon, authenticated;
+create index if not exists ai_rate_limits_window_start_idx
+  on public.ai_rate_limits (window_start);
+
+create or replace function public.consume_ai_request(
+  p_user uuid, p_limit integer, p_window_seconds integer
+) returns table (allowed boolean, window_end timestamptz)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  request_time timestamptz := statement_timestamp();
+  window_size interval := make_interval(secs => p_window_seconds);
+  bucket_start timestamptz;
+  consumed integer;
+begin
+  if p_user is null or p_limit is null or p_limit < 1
+    or p_window_seconds is null or p_window_seconds not between 1 and 86400 then
+    raise exception 'Invalid AI rate limit parameters';
+  end if;
+
+  bucket_start := date_bin(window_size, request_time, timestamptz '1970-01-01 00:00:00+00');
+
+  -- Sample cleanup so most requests only touch their current bucket.
+  if random() < 0.01 then
+    delete from public.ai_rate_limits where window_start < request_time - interval '24 hours';
+  end if;
+
+  insert into public.ai_rate_limits as limits (user_id, window_start, count)
+  values (p_user, bucket_start, 1)
+  on conflict (user_id, window_start) do update
+    set count = limits.count + 1
+    where limits.count < p_limit
+  returning limits.count into consumed;
+
+  return query select consumed is not null, bucket_start + window_size;
+end;
+$$;
+
+revoke execute on function public.consume_ai_request(uuid, integer, integer) from public, anon, authenticated;
+grant execute on function public.consume_ai_request(uuid, integer, integer) to service_role;
+
+commit;
