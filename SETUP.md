@@ -1,16 +1,17 @@
 # Ember — Integration Setup
 
 Ember works fully offline out of the box. This guide wires up the real
-integrations: **Google** (Calendar, Gmail, Contacts), **your bank** (PSD2 via
-Enable Banking — Sparkasse Heidelberg supported), and optional **Claude AI**
-mail features.
+integrations: **Google** (Calendar, Gmail), **your bank** (PSD2 via
+Enable Banking — Sparkasse Heidelberg supported), optional **AI** features,
+**cloud sync** and **push notifications**. iCloud Mail needs no setup here: you
+connect it in the app with an app-specific password.
 
 Everything is configured through environment variables — no credentials ever
 live in code. Tokens are encrypted (AES-256-GCM) into httpOnly cookies and are
 refreshed automatically; nothing secret is readable from the browser.
 
 ```bash
-cp .env.example .env.local     # then fill it in, step by step below
+cp .env.example .env.local     # every variable, empty; fill in what you need below
 npm run dev
 ```
 
@@ -38,21 +39,19 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 
 ---
 
-## 2. Google — Calendar, Gmail, Contacts
+## 2. Google — Calendar, Gmail
 
 **What you get:** two-way calendar sync (all calendars, colors, attendees,
 recurring events, drag & drop), a full Gmail client (labels, search, compose,
-reply, forward, attachments, archive/trash/spam/star), and your Google
-contacts merged into the Contacts page.
+reply, forward, attachments, archive/trash/spam/star).
 
 ### Create the OAuth client
 
 1. Go to [console.cloud.google.com](https://console.cloud.google.com) and
    create a project (e.g. "Ember").
-2. **APIs & Services → Library** — enable these three APIs:
+2. **APIs & Services → Library** — enable these two APIs:
    - **Google Calendar API**
    - **Gmail API**
-   - **People API**
 3. **APIs & Services → OAuth consent screen**:
    - User type: **External**, then fill in app name + your email.
    - Add yourself under **Test users** (while the app is in "Testing" mode,
@@ -83,7 +82,6 @@ the consent screen. Ember requests these scopes:
 |---|---|
 | `calendar` | Read + write events across all your calendars |
 | `gmail.modify` | Read, send, label, archive, trash (no permanent delete scope) |
-| `contacts.readonly` | Show your contacts (read-only) |
 | `openid email profile` | Display which account is connected |
 
 Access tokens auto-refresh server-side. If Google ever revokes the refresh
@@ -173,7 +171,7 @@ Connections page.
 
 ---
 
-## 4. AI (optional) — mail summaries & smart replies
+## 4. AI (optional) — mail, daily briefing, nutrition
 
 Works with **either** provider — Ember uses whichever key is present
 (Anthropic wins if both are set):
@@ -189,16 +187,19 @@ OPENAI_API_KEY=sk-proj-...
 into this file or any other committed file.
 
 With a key present, mail gets a **Summarize with AI** button and the reply
-composer offers three **Smart replies**. Without one, those affordances simply
-don't appear. Calls run server-side; the key is never sent to the browser.
+composer offers three **Smart replies**, the dashboard can write a short daily
+briefing, and Nutrition can estimate a meal from a description. Without a key,
+those affordances simply don't appear. Calls run server-side; the key is never
+sent to the browser. With cloud sync set up (§4b), the AI routes only answer
+signed-in users.
 
 ---
 
 ## 4b. Cloud sync (optional) — your data on every device, live
 
 Without this, Ember keeps all data on the current device. With it, your
-tasks, events, notes, habits, goals, finance entries, contacts and settings
-sync in **realtime** between every device you sign in on (the vault syncs too,
+tasks, events, notes, habits, goals, finance entries, learning progress and
+settings sync in **realtime** between every device you sign in on (the vault syncs too,
 but only as its encrypted ciphertext — the cloud never sees your secrets;
 OAuth/bank tokens never leave the device at all).
 
@@ -336,7 +337,12 @@ keys as `.env.local`, but:
 | `ENABLEBANKING_APP_ID` | same as local |
 | `ENABLEBANKING_PRIVATE_KEY` | **new** — the key as one base64 line (there's no file on Netlify). Generate it locally:<br>`node -e "console.log(require('fs').readFileSync('enablebanking_private.pem','base64'))"` and paste the output. |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` | same as local (optional — cloud sync) |
-| `ANTHROPIC_API_KEY` | same as local (optional) |
+| `SUPABASE_SERVICE_ROLE_KEY` | same as local (optional — push reminders; server only, secret) |
+| `NEXT_PUBLIC_VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | same as local (optional — push) |
+| `CRON_SECRET` | same as local (optional — push; protects the scheduled endpoint) |
+| `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | same as local (optional — AI) |
+
+Netlify sets `URL` and `COMMIT_REF` itself; you don't add those.
 
 Redeploy after adding them (Netlify → Deploys → Trigger deploy).
 

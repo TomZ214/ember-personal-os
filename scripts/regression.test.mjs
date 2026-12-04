@@ -2315,3 +2315,63 @@ test("L3: Berlin completions keep their local day when archived", () => {
     else process.env.TZ = previousTZ;
   }
 });
+
+// Docs match the code: no removed modules, a complete .env.example, the real cron interval.
+test("Docs: no contacts module, .env.example lists every variable, cron comment matches schedule", () => {
+  const read = (file) => readFileSync(path.join(root, file), "utf8");
+  const readme = read("README.md");
+  const setup = read("SETUP.md");
+
+  // the contacts page was removed (store migration v3); the docs must not promise it
+  assert.equal(existsSync(path.join(root, "src/app/contacts")), false);
+  for (const [name, text] of [["README.md", readme], ["SETUP.md", setup]]) {
+    assert.doesNotMatch(text, /contacts/i, `${name} mentions contacts`);
+    assert.doesNotMatch(text, /People API/, `${name} mentions the People API`);
+  }
+  assert.doesNotMatch(read("src/lib/server/google.ts"), /contacts/);
+
+  // there is no demo seed any more
+  assert.equal(existsSync(path.join(root, "src/lib/seed.ts")), false);
+  assert.doesNotMatch(readme, /demo data so|seeds itself/i);
+
+  // every route the README lists exists
+  for (const [, route] of readme.matchAll(/^\| `(\/[a-z]*)[^`]*` \|/gm)) {
+    const dir = route === "/" ? "src/app" : path.join("src/app", route);
+    assert.ok(existsSync(path.join(root, dir, "page.tsx")) || existsSync(path.join(root, dir)), `README lists ${route}`);
+  }
+
+  // SETUP tells people to copy .env.example: it must exist, be committable and complete
+  assert.match(setup, /cp \.env\.example \.env\.local/);
+  const example = read(".env.example");
+  assert.ok(read(".gitignore").split("\n").includes("!.env.example"));
+  const listed = new Set([...example.matchAll(/^([A-Z0-9_]+)=/gm)].map((m) => m[1]));
+  const runtime = new Set(["NODE_ENV", "URL", "COMMIT_REF", "NEXT_PUBLIC_APP_REVISION"]);
+  const used = new Set();
+  const walk = (dir) => {
+    for (const entry of require("node:fs").readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(rel);
+      else if (/\.(ts|tsx|mts)$/.test(entry.name)) {
+        for (const m of read(rel).matchAll(/process\.env\.([A-Z0-9_]+)/g)) used.add(m[1]);
+      }
+    }
+  };
+  walk("src");
+  walk("netlify");
+  for (const name of used) {
+    if (!runtime.has(name)) assert.ok(listed.has(name), `.env.example misses ${name}`);
+  }
+  // only empty values or harmless placeholders, never a real-looking secret
+  for (const [, name, value] of example.matchAll(/^([A-Z0-9_]+)=(.*)$/gm)) {
+    if (/KEY|SECRET/.test(name) && !name.endsWith("_PATH")) assert.equal(value, "", `${name} must stay empty`);
+  }
+
+  // comments about the push cron must name the interval it really runs at
+  const cron = read("netlify/functions/push-cron.mts");
+  const minutes = Number(cron.match(/schedule:\s*"\*\/(\d+) \* \* \* \*"/)[1]);
+  for (const file of ["netlify/functions/push-cron.mts", "supabase/family.sql", "supabase/schema.sql", "SETUP.md"]) {
+    for (const [, n] of read(file).matchAll(/every (\d+) min/g)) {
+      assert.equal(Number(n), minutes, `${file} says every ${n} min`);
+    }
+  }
+});
