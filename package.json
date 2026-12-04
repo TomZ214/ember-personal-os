@@ -42,7 +42,7 @@
     "@tailwindcss/postcss": "^4",
     "@tauri-apps/cli": "^2.13.0",
     "@types/mailparser": "^3.9.0",
-    "@types/node": "^20",
+    "@types/node": "^26",
     "@types/nodemailer": "^8.0.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
