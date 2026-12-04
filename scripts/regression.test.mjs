@@ -2937,3 +2937,18 @@ test("Dependabot watches npm, GitHub Actions and Cargo every week", () => {
   assert.ok(existsSync(path.join(root, "src-tauri/Cargo.toml")));
   assert.ok(existsSync(path.join(root, "package-lock.json")));
 });
+
+// Majors the toolchain cannot take yet stay out of Dependabot until it catches up.
+test("Dependabot holds back @types/node and eslint majors only", () => {
+  const config = readFileSync(path.join(root, ".github/dependabot.yml"), "utf8");
+  const npm = config.split(/^\s*- package-ecosystem:\s*/m).find((block) => block.startsWith("npm"));
+  for (const name of ['"@types/node"', "eslint"]) {
+    const rule = new RegExp(`- dependency-name: ${name.replace(/[/@]/g, "\\$&")}\\s*\\n\\s*update-types: \\["version-update:semver-major"\\]`);
+    assert.match(npm, rule, `${name} majors ignored`);
+  }
+  assert.equal((npm.match(/- dependency-name:/g) ?? []).length, 2, "nothing else is ignored");
+  // the reason still holds: Node 20 runtime types, eslint 9
+  const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.match(pkg.devDependencies["@types/node"], /^\^20/);
+  assert.match(pkg.devDependencies.eslint, /^\^9/);
+});
