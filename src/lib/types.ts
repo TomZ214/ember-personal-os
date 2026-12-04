@@ -25,7 +25,7 @@ export type RepeatFreq =
 
 /** monthly can repeat on a day-of-month or on an nth weekday (e.g. last Friday) */
 export type MonthlyMode =
-  | { mode: "day" }                                   // same day number each month
+  | { mode: "day"; day?: number }                     // intended day of month (1..31)
   | { mode: "weekday"; nth: number; weekday: number }; // nth 1..4 or -1 = last; weekday 0=Sun..6=Sat
 
 export type RepeatEnd =

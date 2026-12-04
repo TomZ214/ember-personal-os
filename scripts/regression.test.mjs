@@ -2102,3 +2102,114 @@ test("M10: the Settings sync runner reports the bank hook's failure", async () =
   assert.ok(localStorage.getItem("ember-sync-bank"));
   assert.equal(toasts[1][1], "success");
 });
+
+test("M5: Finanzguru parses quoted amounts by value and uses file evidence for ambiguous separators", () => {
+  const { parseDelimited, parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
+  const imported = parseImport(parseDelimited([
+    "Date,Amount",
+    '2026-01-01,"1,234.56"',
+    '2026-01-02,"-1.234,56 €"',
+    '2026-01-03,"12,5"',
+    '2026-01-04,"1,234,567.89"',
+    '2026-01-05,"1,234"',
+    '2026-01-06,"1.234"',
+    '2026-01-07,"12,34.56"',
+    '2026-01-08,"1.23.456"',
+  ].join("\n")));
+  assert.deepEqual(Array.from(imported.rows, (r) => r.amount), [1234.56, 1234.56, 12.5, 1234567.89, 1.23, 1234]);
+  assert.equal(imported.rows[1].kind, "expense");
+  assert.equal(imported.skipped, 2);
+
+  const english = parseImport(parseDelimited('Date,Amount\n2026-01-01,"1,234.56"\n2026-01-02,"1,234"\n2026-01-03,1.234'));
+  assert.deepEqual(Array.from(english.rows, (r) => r.amount), [1234.56, 1234, 1.23]);
+});
+
+test("M6: same-day tasks keep the intended day through short months", () => {
+  const load = sourceLoader({}, { window: {} });
+  const { useEmber } = load("src/lib/store.ts");
+  const { nextOccurrence } = load("src/lib/recurrence.ts");
+  const repeat = { freq: "monthly", interval: 1, monthly: { mode: "day" } };
+  assert.equal(nextOccurrence(repeat, "2027-02-28").date, "2027-03-28");
+
+  const state = () => useEmber.getState();
+  state().addTask({ title: "Month end", due: "2027-01-31", repeat });
+  for (const due of ["2027-02-28", "2027-03-31", "2027-04-30"]) {
+    const current = state().tasks.find((t) => t.status === "todo");
+    state().updateTask(current.id, { status: "done" });
+    const next = state().tasks.find((t) => t.status === "todo");
+    assert.equal(next.due, due);
+    assert.equal(next.repeat.monthly.day, 31);
+  }
+});
+
+test("L1: quick-add reads dotted times without consuming them as dates", () => {
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 4, 12]));
+    }
+  }
+  const { parseQuickTask } = sourceLoader({}, { Date: FixedDate })("src/lib/nlp.ts");
+  const task = parseQuickTask("Call 14.30");
+  assert.deepEqual({ ...task }, { title: "Call", due: "2026-12-04", time: "14:30" });
+  for (const token of ["14.3.", "14.03.2027"]) {
+    const dated = parseQuickTask(`Call ${token}`);
+    assert.deepEqual({ ...dated }, { title: "Call", due: "2027-03-14", time: undefined });
+  }
+  assert.equal(parseQuickTask("Call 31.04.2027").due, undefined);
+});
+
+test("L2: moving an exam earlier pulls existing cards into due counts and sessions", () => {
+  const load = sourceLoader({}, { window: {} });
+  const { useEmber } = load("src/lib/store.ts");
+  const { buildSession, packStats } = load("src/lib/learn/srs.ts");
+  const pack = { id: "test-pack", examDate: "2027-01-20", cards: [{ id: "card" }], quiz: [] };
+  const state = () => useEmber.getState();
+  const key = "test-pack:card";
+  useEmber.setState({ learn: {
+    ...state().learn,
+    cards: { [key]: { due: "2027-01-25", last: "2027-01-01", interval: 24, reps: 3, lapses: 0, ease: 2.5 } },
+  } });
+  const check = (today, count) => {
+    assert.equal(packStats(pack, state().learn, today).due, count);
+    assert.deepEqual(Array.from(buildSession([pack], state().learn, today), (item) => item.card.id), count ? ["card"] : []);
+  };
+
+  check("2027-01-09", 0);
+  state().setLearnExam(pack.id, "2027-01-10");
+  check("2027-01-08", 0);
+  check("2027-01-09", 1);
+  assert.equal(state().learn.cards[key].due, "2027-01-25");
+  state().setLearnExam(pack.id, "");
+  check("2027-01-09", 0);
+});
+
+test("L3: Berlin completions keep their local day when archived", () => {
+  const previousTZ = process.env.TZ;
+  process.env.TZ = "Europe/Berlin";
+  try {
+    let now = Date.parse("2027-01-08T23:30:00.000Z");
+    class FixedDate extends Date {
+      constructor(...args) {
+        super(...(args.length ? args : [now]));
+      }
+      static now() { return now; }
+    }
+    const load = sourceLoader({}, { Date: FixedDate, window: {} });
+    const { completionDayKey, todayKey } = load("src/lib/dates.ts");
+    const { useEmber } = load("src/lib/store.ts");
+    const state = () => useEmber.getState();
+    state().addTask({ title: "After midnight" });
+    state().updateTask(state().tasks[0].id, { status: "done" });
+
+    const liveDay = completionDayKey(state().tasks[0].completedAt);
+    assert.equal(liveDay, "2027-01-09");
+    assert.equal(liveDay, todayKey());
+    assert.equal(completionDayKey("invalid"), undefined);
+    now += 48 * 3_600_000;
+    assert.equal(state().purgeCompletedTasks(), 1);
+    assert.deepEqual({ ...state().completionLog }, { [liveDay]: 1 });
+  } finally {
+    if (previousTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTZ;
+  }
+});

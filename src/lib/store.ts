@@ -2,7 +2,7 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { dayKey, todayKey } from "./dates";
+import { completionDayKey, dayKey, todayKey } from "./dates";
 import { advanceEnd, nextOccurrence as ruleNext, ruleExhausted, ruleForTask } from "./recurrence";
 import { purgeSeedData } from "./migrations";
 import { cleanProfile, emptyNutrition, type FoodEntry, type Food, type Meal, type NutritionProfile, type NutritionState } from "./nutrition";
@@ -29,9 +29,13 @@ export const COMPLETED_TASK_TTL_HOURS = 36;
  * with its due date/time rolled forward per the (possibly advanced) rule.
  */
 function nextTaskOccurrence(task: Task, order: number): Task | null {
-  const rule = ruleForTask(task);
+  let rule = ruleForTask(task);
   if (rule.freq === "none" || ruleExhausted(rule)) return null;
   const from = task.due ?? todayKey();
+  if (rule.freq === "monthly" && rule.monthly?.mode !== "weekday" && rule.monthly?.day === undefined) {
+    const day = Number(from.slice(8, 10));
+    if (day >= 1 && day <= 31) rule = { ...rule, monthly: { mode: "day", day } };
+  }
   const next = ruleNext(rule, from, task.time);
   if (!next) return null;
   return {
@@ -320,7 +324,8 @@ export const useEmber = create<EmberState>()(
 
             // remember the completion before dropping the task, so the
             // two-week activity chart keeps its shape
-            const day = t.completedAt.slice(0, 10);
+            const day = completionDayKey(t.completedAt);
+            if (!day) return true;
             log[day] = (log[day] ?? 0) + 1;
             removed++;
             return false;

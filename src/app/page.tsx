@@ -6,7 +6,7 @@ import { Mail } from "lucide-react";
 import { useEmber, useHydrated } from "@/lib/store";
 import { useGmailUnread } from "@/hooks/useIntegrations";
 import { greetingFor, useLang, useT } from "@/lib/i18n";
-import { todayKey, dfLocale } from "@/lib/dates";
+import { completionDayKey, todayKey, dfLocale } from "@/lib/dates";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { ProgressRing } from "@/components/ui/misc";
 import { AgendaWidget } from "@/components/widgets/Agenda";
@@ -27,7 +27,7 @@ function useScore() {
   const habits = useEmber((s) => s.habits);
   const focus = useEmber((s) => s.focus);
   const today = todayKey();
-  const tasksDone = tasks.filter((t) => t.completedAt?.slice(0, 10) === today).length;
+  const tasksDone = tasks.filter((t) => completionDayKey(t.completedAt) === today).length;
   const habitsDone = habits.filter((h) => h.log[today]).length;
   const sessions = focus.sessionsDate === today ? focus.sessionsToday : 0;
   const score =

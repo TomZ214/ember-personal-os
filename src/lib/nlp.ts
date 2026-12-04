@@ -67,15 +67,20 @@ function parseWhen(input: string): When | null {
     });
   }
 
-  // explicit date 24.12. / 24.12.2026 / 12/24
+  // explicit date 24.12. / 24.12.2026
   if (!matchedDate) {
-    matchedDate = consume(/\s(\d{1,2})\.(\d{1,2})\.?(\d{4})?\s/, (m) => {
-      const now = new Date();
-      const year = m[3] ? parseInt(m[3]) : now.getFullYear();
-      const d = new Date(year, parseInt(m[2]) - 1, parseInt(m[1]));
-      if (!m[3] && d < startOfDay(now)) d.setFullYear(year + 1);
+    for (const m of text.matchAll(/\s(\d{1,2})\.(\d{1,2})(?:\.(\d{4})?)?(?=\s)/g)) {
+      const [day, month] = [Number(m[1]), Number(m[2]) - 1];
+      const year = m[3] ? Number(m[3]) : date.getFullYear();
+      const d = new Date(year, month, day);
+      if (d.getMonth() !== month || d.getDate() !== day) continue;
+      if (!m[3] && d < date) d.setFullYear(year + 1);
+      if (d.getMonth() !== month || d.getDate() !== day) continue;
       date = d;
-    });
+      matchedDate = true;
+      text = text.replace(m[0], " ");
+      break;
+    }
   }
 
   // duration ("90min", "2h")
