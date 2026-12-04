@@ -2315,3 +2315,42 @@ test("L3: Berlin completions keep their local day when archived", () => {
     else process.env.TZ = previousTZ;
   }
 });
+
+// Quick-entry regression for dotted dates and times.
+test("quick-add distinguishes dotted times, explicit dates, and invalid values", () => {
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 4, 12]));
+    }
+  }
+  const { parseQuickEvent, parseQuickTask } = sourceLoader({}, { Date: FixedDate })("src/lib/nlp.ts");
+  const cases = [
+    ["Call 10.05", "2026-12-04", 605, "Call"],
+    ["Termin 9.12 Uhr", "2026-12-04", 552, "Termin"],
+    ["Call um 10.05", "2026-12-04", 605, "Call"],
+    ["Call 14.30", "2026-12-04", 870, "Call"],
+    ["Arzt 10.05.", "2027-05-10", 540, "Arzt"],
+    ["Arzt 10.05.2027", "2027-05-10", 540, "Arzt"],
+    ["Arzt 10.05. 9.30", "2027-05-10", 570, "Arzt"],
+    ["Arzt 10.05.2027 um 14.30", "2027-05-10", 870, "Arzt"],
+    ["Call um 10.05.", "2026-12-04", 605, "Call"],
+    ["Call at 10.05.", "2026-12-04", 605, "Call"],
+    ["Termin 9.12.Uhr", "2026-12-04", 552, "Termin"],
+    ["Termin 9.12. Uhr", "2026-12-04", 552, "Termin"],
+    ["Arzt am 10.05.", "2027-05-10", 540, "Arzt"],
+    ["Arzt am 10.05", "2027-05-10", 540, "Arzt"],
+    ["Arzt am 10.05 um 9.30", "2027-05-10", 570, "Arzt"],
+    ["Dentist on 10.05.", "2027-05-10", 540, "Dentist"],
+    ["Test 25.70 heute", "2026-12-04", 540, "Test 25.70"],
+    ["Test 24.00 9.30", "2026-12-04", 570, "Test 24.00"],
+    ["Call morgen 14:30 90min", "2026-12-05", 870, "Call", 90],
+    ["Call monday 2pm 2h", "2026-12-07", 840, "Call", 120],
+    ["Call um 9", "2026-12-04", 540, "Call"],
+    ["Call at 9", "2026-12-04", 540, "Call"],
+  ];
+  for (const [input, date, start, title, duration = 60] of cases) {
+    assert.deepEqual({ ...parseQuickEvent(input) }, { date, start, title, end: start + duration }, input);
+  }
+  assert.equal(parseQuickEvent("Test 25.70"), null);
+  assert.deepEqual({ ...parseQuickTask("Test 25.70") }, { title: "Test 25.70", due: undefined, time: undefined });
+});
