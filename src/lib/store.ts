@@ -210,6 +210,13 @@ interface EmberState {
   stopFocus: (completed: boolean) => void;
 }
 
+const IMPORTED_INBOX_LIMIT = 500;
+
+// Inbox IDs are UUIDs, so object keys retain their insertion order after JSON round trips.
+function boundedInboxIds(ids: string[]): Record<string, true> {
+  return Object.fromEntries([...new Set(ids)].slice(-IMPORTED_INBOX_LIMIT).map((id) => [id, true]));
+}
+
 export const useEmber = create<EmberState>()(
   persist(
     (set, get) => ({
@@ -269,11 +276,14 @@ export const useEmber = create<EmberState>()(
 
       addTask: (t) =>
         set((s) => {
-          if (t.sharedId && (s.importedInboxIds[t.sharedId] || s.tasks.some((task) => task.sharedId === t.sharedId))) {
-            return { importedInboxIds: { ...s.importedInboxIds, [t.sharedId]: true } };
+          const importedInboxIds = t.sharedId
+            ? boundedInboxIds([...Object.keys(s.importedInboxIds), t.sharedId])
+            : s.importedInboxIds;
+          if (t.sharedId && (s.importedInboxIds[t.sharedId] === true || s.tasks.some((task) => task.sharedId === t.sharedId))) {
+            return { importedInboxIds };
           }
           return {
-            ...(t.sharedId && { importedInboxIds: { ...s.importedInboxIds, [t.sharedId]: true } }),
+            importedInboxIds,
             tasks: [
               {
                 id: t.sharedId ?? uid(), title: t.title, notes: t.notes, status: t.status ?? "todo",
@@ -626,6 +636,9 @@ export const useEmber = create<EmberState>()(
         const p = (persisted ?? {}) as Partial<EmberState>;
         return {
           ...current, ...p,
+          importedInboxIds: boundedInboxIds(Array.isArray(p.importedInboxIds)
+            ? p.importedInboxIds.filter((id): id is string => typeof id === "string")
+            : Object.keys(p.importedInboxIds ?? {})),
           nutrition: withNutritionDefaults(p.nutrition),
           pet: withPetDefaults(p.pet),
           learn: cleanProgress(p.learn),
