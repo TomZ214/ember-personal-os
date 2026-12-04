@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           # Next.js 16 needs >=20.9. Same major as desktop-release.yml; @types/node is ^20.
           node-version: 20
