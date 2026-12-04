@@ -4,19 +4,22 @@ import { useEffect } from "react";
 import { create } from "zustand";
 import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import {
-  applyCloudData, claimInboxTasks, cloudConfigured, collectCloudData, deviceId, LAST_SYNC_KEY,
-  pullCloud, pushCloud, reconcileSharedTasks, supabase, type CloudRow,
+  acknowledgeInboxTasks, applyCloudData, cloudConfigured, collectCloudData, deviceId,
+  emptyCloudData, hasLocalCloudData, LAST_SYNC_KEY, pullCloud, pushCloud, readInboxTasks,
+  reconcileSharedTasks, supabase, SYNC_DIRTY_KEY, SYNC_OWNER_KEY, type CloudRow,
 } from "@/lib/cloud";
-import { useEmber } from "@/lib/store";
+import { useEmber, type CloudData } from "@/lib/store";
+import { mergeCloudData } from "@/lib/cloudMerge";
+import { subscribeToVaultWrites } from "@/lib/crypto";
 import { refreshPushSubscription } from "@/lib/push";
 import { toast } from "@/components/ui/toast";
 
 /**
  * Device↔cloud sync engine (Supabase, optional).
  *
- *   local change ──debounce──▶ push (upsert own row)
+ *   local change ──debounce──▶ push (conditional write to own row)
  *   other device's push ──realtime──▶ applied here instantly
- *   sign-in / manual sync ──▶ pull, newer side wins
+ *   sign-in / manual sync ──▶ pull and merge pending changes
  *
  * `<CloudSyncEngine/>` mounts the machinery exactly once (in the Shell);
  * everything else reads `useCloudStatus()` and calls the exported actions.
@@ -30,6 +33,12 @@ interface CloudStatus {
   syncing: boolean;
   error: string | null;
   lastSync: string | null;
+  accountChoice: {
+    kind: "foreign-local-data";
+    previousAccountId: string | null;
+    accountId: string;
+    hasCloudData: boolean;
+  } | null;
 }
 
 export const useCloudStatus = create<CloudStatus>(() => ({
@@ -40,12 +49,15 @@ export const useCloudStatus = create<CloudStatus>(() => ({
   syncing: false,
   error: null,
   lastSync: null,
+  accountChoice: null,
 }));
 
 const set = useCloudStatus.setState;
-let currentUserId: string | null = null;
-// guard: don't echo a snapshot we just applied back into the cloud
-let applyingRemote = false;
+let active: {
+  uid: string;
+  sync: () => Promise<void>;
+  choose: (keepLocal: boolean) => Promise<void>;
+} | null = null;
 
 /* ---------------- actions ---------------- */
 
@@ -77,68 +89,32 @@ export async function cloudVerifyCode(email: string, code: string): Promise<stri
 
 export async function cloudSignOut(): Promise<void> {
   await (await supabase())?.auth.signOut();
-  localStorage.removeItem(LAST_SYNC_KEY);
   set({ lastSync: null });
 }
 
-async function push(uid: string): Promise<void> {
-  try {
-    const at = await pushCloud(uid);
-    set({ lastSync: at, error: null });
-    // report family-task completion back to the submitters (best effort)
-    void reconcileSharedTasks(uid, useEmber.getState().tasks).catch(() => {});
-  } catch (e) {
-    set({ error: e instanceof Error ? e.message : String(e) });
-  }
-}
-
-/** pull remote and reconcile — the newer side wins */
-async function reconcile(uid: string, isCurrent = () => currentUserId === uid): Promise<"pulled" | "pushed" | "in-sync"> {
-  const remote: CloudRow | null = await pullCloud(uid);
-  if (!isCurrent()) return "in-sync";
-  const local = localStorage.getItem(LAST_SYNC_KEY);
-  if (!remote) {
-    await pushCloud(uid);
-    set({ lastSync: localStorage.getItem(LAST_SYNC_KEY) });
-    return "pushed";
-  }
-  if (!local || remote.updated_at > local) {
-    applyingRemote = true;
-    try {
-      applyCloudData(remote.data);
-      localStorage.setItem(LAST_SYNC_KEY, remote.updated_at);
-      set({ lastSync: remote.updated_at });
-    } finally {
-      applyingRemote = false;
-    }
-    return "pulled";
-  }
-  return "in-sync";
-}
-
 export async function cloudSyncNow(): Promise<void> {
-  if (!currentUserId) return;
-  set({ syncing: true, error: null });
-  try {
-    const uid = currentUserId;
-    await reconcile(uid);
-    if (currentUserId === uid) await drainInbox(uid);
-    if (currentUserId === uid) await push(uid);
-  } catch (e) {
-    set({ error: e instanceof Error ? e.message : String(e) });
-  }
-  set({ syncing: false });
+  await active?.sync();
+}
+
+export async function keepLocalData(): Promise<void> {
+  await active?.choose(true);
+}
+
+export async function startFresh(): Promise<void> {
+  await active?.choose(false);
 }
 
 const INBOX_PRIORITIES = ["low", "medium", "high", "urgent"] as const;
 const INBOX_RECURRENCES = ["none", "daily", "weekly", "monthly"] as const;
 
-/** turn pending family quick-add rows into real tasks (claim-then-add) */
-async function drainInbox(uid: string): Promise<void> {
+/** Persist the import and its receipt before acknowledging the inbox rows. */
+async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> {
   try {
-    const pending = await claimInboxTasks(uid);
-    if (pending.length === 0) return;
-    const { addTask } = useEmber.getState();
+    const pending = await readInboxTasks(uid);
+    if (!isCurrent() || pending.length === 0) return;
+    const { addTask, tasks, importedInboxIds } = useEmber.getState();
+    const imported = new Set([...Object.keys(importedInboxIds), ...tasks.map((t) => t.sharedId)]);
+    let added = 0;
     for (const t of pending) {
       const priority = INBOX_PRIORITIES.find((p) => p === t.priority) ?? "medium";
       const recurrence = INBOX_RECURRENCES.find((r) => r === t.recurrence) ?? "none";
@@ -149,15 +125,24 @@ async function drainInbox(uid: string): Promise<void> {
         priority,
         due: t.due ?? undefined,
         time: t.time ?? undefined,
-        // prefer the full rule the family member chose; fall back to the legacy field
         repeat: t.repeat ?? undefined,
         recurrence: t.repeat ? "none" : recurrence,
-        sharedId: t.id, // links back to shared_tasks so the sender sees status
+        sharedId: t.id,
       });
+      if (!imported.has(t.id)) added++;
     }
-    toast(pending.length === 1 ? "1 neue Aufgabe von der Familie" : `${pending.length} neue Aufgaben von der Familie`);
+
+    const { storage, name } = useEmber.persist.getOptions();
+    if (!storage || !name) return;
+    const stored = await storage.getItem(name);
+    const ids = pending.map((t) => t.id);
+    if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) return;
+    await acknowledgeInboxTasks(uid, ids, isCurrent);
+    if (added && isCurrent()) {
+      toast(added === 1 ? "1 neue Aufgabe von der Familie" : `${added} neue Aufgaben von der Familie`);
+    }
   } catch {
-    // table may not exist yet (family.sql not run) — quick-add is optional
+    // Leave rows available for retry if the inbox or local storage failed.
   }
 }
 
@@ -201,73 +186,226 @@ export function CloudSyncEngine() {
   return null;
 }
 
-/** subscribe to auth, realtime and local changes; returns the cleanup */
+/** Subscribe to auth, realtime and local changes. */
 function startEngine(sb: SupabaseClient): () => void {
-  let channel: RealtimeChannel | null = null;
-  let pushTimer: ReturnType<typeof setTimeout> | null = null;
-  let unsubStore: (() => void) | null = null;
+  let stopSession: (() => void) | undefined;
+  let scheduleUpload: (() => void) | undefined;
   let disposed = false;
-  let generation = 0;
+  let applyingRemote = false;
+  let revision = 0;
+  let observed = collectCloudData();
+  let baseline = localStorage.getItem(SYNC_DIRTY_KEY) ? undefined : observed;
 
-  const stopSync = () => {
-    generation++;
-    if (pushTimer) {
-      clearTimeout(pushTimer);
-      pushTimer = null;
-    }
-    if (channel) {
-      sb.removeChannel(channel);
-      channel = null;
-    }
-    if (unsubStore) {
-      unsubStore();
-      unsubStore = null;
-    }
+  const dirty = () => revision !== 0 || !!localStorage.getItem(SYNC_DIRTY_KEY);
+  const localChange = () => {
+    if (applyingRemote) return;
+    const next = collectCloudData();
+    if (!Object.keys(next).some((key) => next[key as keyof CloudData] !== observed[key as keyof CloudData])) return;
+    observed = next;
+    revision++;
+    // Keep the in-memory dirty revision if storage is full.
+    try { localStorage.setItem(SYNC_DIRTY_KEY, "1"); } catch { /* local storage unavailable */ }
+    scheduleUpload?.();
   };
+  const unsubStore = useEmber.subscribe(localChange);
+  const unsubVault = subscribeToVaultWrites(localChange);
 
-  const startSync = (uid: string) => {
-    if (disposed || currentUserId === uid) return;
-    stopSync();
-    currentUserId = uid;
-    const ownGeneration = generation;
-    const isCurrent = () => !disposed && generation === ownGeneration && currentUserId === uid;
+  function apply(data: CloudData) {
+    applyingRemote = true;
+    try {
+      applyCloudData(data);
+    } finally {
+      observed = collectCloudData();
+      applyingRemote = false;
+    }
+  }
 
-    // Nothing is uploaded until the first pull has settled: a change made in
-    // the first seconds (a cleanup, the cat being looked at) must not reach
-    // the cloud first and win over a newer snapshot from another device.
-    let settled = false;
-    let pending = false;
-    const schedulePush = () => {
-      if (pushTimer) clearTimeout(pushTimer);
-      pushTimer = setTimeout(() => void push(uid), 2500);
+  function startSync(uid: string) {
+    if (disposed || active?.uid === uid) return;
+    stopSession?.();
+    set({ accountChoice: null, lastSync: null, syncing: false, error: null });
+    let ready = false;
+    let lastSync: string | null = null;
+    let newest: CloudRow | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let running: Promise<void> | null = null;
+    let choosing = false;
+    const isCurrent = () => !disposed && active === session;
+    const canSync = () => isCurrent() && ready && localStorage.getItem(SYNC_OWNER_KEY) === uid;
+    const setError = (error: unknown) => {
+      if (isCurrent()) set({ error: error instanceof Error ? error.message : String(error) });
+    };
+    const setLastSync = (at: string) => {
+      lastSync = at;
+      localStorage.setItem(LAST_SYNC_KEY, at);
+      set({ lastSync: at });
+    };
+    const receive = (row: CloudRow) => {
+      if (lastSync && Date.parse(row.updated_at) <= Date.parse(lastSync)) return false;
+      if (dirty()) {
+        apply(mergeCloudData(collectCloudData(), row.data, baseline));
+        // An in-flight upload only covers the snapshot it captured.
+        revision++;
+        baseline = { ...baseline, ...row.data };
+      } else {
+        apply(row.data);
+        baseline = observed;
+      }
+      setLastSync(row.updated_at);
+      return true;
+    };
+    const schedule = () => {
+      if (!canSync()) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { void sync(false); }, 2500);
     };
 
-    // Claim family tasks only after the initial snapshot has been applied.
-    // Otherwise the pull can erase tasks already deleted from the inbox.
-    void reconcile(uid, isCurrent)
-      .finally(() => {
-        settled = true;
-        if (pending && isCurrent()) {
-          pending = false;
-          schedulePush();
+    async function upload(remote: CloudRow | null) {
+      const version = revision;
+      const snapshot = collectCloudData();
+      const at = await pushCloud(uid, snapshot, remote?.updated_at ?? null, canSync);
+      if (!canSync()) return;
+      if (!at) {
+        schedule();
+        return;
+      }
+      if (!lastSync || Date.parse(at) >= Date.parse(lastSync)) {
+        setLastSync(at);
+        baseline = snapshot;
+        if (revision === version) {
+          revision = 0;
+          localStorage.removeItem(SYNC_DIRTY_KEY);
         }
-      })
-      .then(() => {
-        if (isCurrent()) return drainInbox(uid);
-      })
-      .catch((e) => {
-        if (isCurrent()) set({ error: e instanceof Error ? e.message : String(e) });
-      });
-    // keep this device's push subscription alive server-side
-    void refreshPushSubscription(uid).catch(() => {});
+      }
+      set({ error: null });
+      if (dirty()) schedule();
+      void reconcileSharedTasks(uid, snapshot.tasks).catch(() => {});
+    }
 
-    // realtime: other devices' pushes land here instantly
-    channel = sb
-      .channel(`os_state_${uid}`)
+    async function sync(manual: boolean) {
+      if (!canSync()) {
+        if (manual && isCurrent() && !useCloudStatus.getState().accountChoice) await initialize();
+        return;
+      }
+      if (running) {
+        if (!manual) schedule();
+        return running;
+      }
+      clearTimeout(timer);
+      if (manual) set({ syncing: true, error: null });
+      running = (async () => {
+        try {
+          const remote = await pullCloud(uid);
+          if (!canSync()) return;
+          if (remote) receive(remote);
+          if (manual) await drainInbox(uid, canSync);
+          if (canSync() && (manual || dirty() || !remote)) await upload(remote);
+        } catch (error) {
+          setError(error);
+        } finally {
+          running = null;
+          if (isCurrent() && manual) set({ syncing: false });
+        }
+      })();
+      return running;
+    }
+
+    async function initialize(choice?: boolean) {
+      if (choosing || !isCurrent()) return;
+      choosing = true;
+      try {
+        const pulled = await pullCloud(uid);
+        if (!isCurrent()) return;
+        const remote = newest && (!pulled || Date.parse(newest.updated_at) > Date.parse(pulled.updated_at))
+          ? newest : pulled;
+        // Devices synced before the account marker existed: a last-sync stamp
+        // survives only while the same account stays signed in (sign-out used
+        // to clear it), so this device's data already belongs to this account.
+        if (localStorage.getItem(SYNC_OWNER_KEY) === null && localStorage.getItem(LAST_SYNC_KEY) !== null) {
+          localStorage.setItem(SYNC_OWNER_KEY, uid);
+        }
+        const owner = localStorage.getItem(SYNC_OWNER_KEY);
+        const different = owner !== uid;
+        const foreignData = owner !== null || hasLocalCloudData();
+        if (different && foreignData &&
+          ((choice === undefined && (!remote || dirty())) || (remote && choice === true))) {
+          set({ accountChoice: { kind: "foreign-local-data", previousAccountId: owner, accountId: uid, hasCloudData: !!remote } });
+          return;
+        }
+        let adoptedAt: string | null = null;
+        if (different) {
+          if (choice === true && !remote) {
+            // Claim the empty cloud row before relabeling local data. If another
+            // device filled it first, the foreign snapshot must stay separate.
+            const version = revision;
+            const snapshot = collectCloudData();
+            adoptedAt = await pushCloud(uid, snapshot, null, isCurrent, owner);
+            if (!isCurrent() || localStorage.getItem(SYNC_OWNER_KEY) !== owner) return;
+            if (!adoptedAt) {
+              set({ accountChoice: { kind: "foreign-local-data", previousAccountId: owner, accountId: uid, hasCloudData: true } });
+              return;
+            }
+            baseline = snapshot;
+            if (revision === version) {
+              revision = 0;
+              localStorage.removeItem(SYNC_DIRTY_KEY);
+            }
+          } else if (remote || choice === false) {
+            // An interrupted replacement must not leave the new data labeled as the old account.
+            localStorage.removeItem(SYNC_OWNER_KEY);
+            apply({ ...emptyCloudData(), ...remote?.data });
+            baseline = observed;
+            revision = 0;
+            localStorage.removeItem(SYNC_DIRTY_KEY);
+          }
+          localStorage.removeItem(LAST_SYNC_KEY);
+          localStorage.setItem(SYNC_OWNER_KEY, uid);
+          if (adoptedAt) {
+            setLastSync(adoptedAt);
+            if (newest) receive(newest);
+          } else if (remote) {
+            setLastSync(remote.updated_at);
+          }
+        } else {
+          lastSync = localStorage.getItem(LAST_SYNC_KEY);
+          set({ lastSync });
+          if (remote) receive(remote);
+        }
+
+        ready = true;
+        set({ accountChoice: null, error: null });
+        if (!remote && !adoptedAt) {
+          // Even an empty account must retry its first upload after a conflict.
+          revision++;
+          running = upload(null);
+          try { await running; } finally { running = null; }
+        }
+        if (canSync()) {
+          if (dirty()) schedule();
+          await drainInbox(uid, canSync);
+          if (canSync()) void refreshPushSubscription(uid).catch(() => {});
+        }
+      } catch (error) {
+        setError(error);
+      } finally {
+        choosing = false;
+      }
+    }
+
+    const session = {
+      uid,
+      sync: () => sync(true),
+      choose: async (keepLocal: boolean) => {
+        const choice = useCloudStatus.getState().accountChoice;
+        if (choice?.accountId === uid && !(keepLocal && choice.hasCloudData)) await initialize(keepLocal);
+      },
+    };
+    active = session;
+    const channel: RealtimeChannel = sb.channel(`os_state_${uid}`)
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "task_inbox", filter: `user_id=eq.${uid}` },
-        () => void drainInbox(uid),
+        () => { if (canSync()) void drainInbox(uid, canSync); },
       )
       .on(
         "postgres_changes",
@@ -275,53 +413,58 @@ function startEngine(sb: SupabaseClient): () => void {
         (payload) => {
           const row = payload.new as CloudRow;
           if (!isCurrent() || !row?.data || row.device_id === deviceId()) return;
-          applyingRemote = true;
+          if (!canSync()) {
+            if (!newest || Date.parse(row.updated_at) > Date.parse(newest.updated_at)) newest = row;
+            return;
+          }
           try {
-            applyCloudData(row.data);
-            localStorage.setItem(LAST_SYNC_KEY, row.updated_at);
-            set({ lastSync: row.updated_at });
-            toast("Synced from another device", "info");
-          } finally {
-            applyingRemote = false;
+            if (receive(row)) {
+              if (dirty()) schedule();
+              toast("Synced from another device", "info");
+            }
+          } catch (error) {
+            setError(error);
           }
         },
       )
       .subscribe();
+    scheduleUpload = schedule;
+    stopSession = () => {
+      active = null;
+      stopSession = undefined;
+      scheduleUpload = undefined;
+      clearTimeout(timer);
+      void sb.removeChannel(channel);
+    };
+    void initialize();
+  }
 
-    // local changes → debounced push
-    unsubStore = useEmber.subscribe(() => {
-      if (applyingRemote) return;
-      if (!settled) {
-        pending = true;
-        return;
-      }
-      schedulePush();
-    });
-  };
-
-  const init = setTimeout(async () => {
-    const { data } = await sb.auth.getSession();
+  const updateSession = (s: Awaited<ReturnType<typeof sb.auth.getSession>>["data"]["session"]) => {
     if (disposed) return;
-    const s = data.session;
     set({ authLoading: false, signedIn: !!s, email: s?.user.email ?? null });
     if (s) startSync(s.user.id);
-  }, 0);
-
-  const { data: authSub } = sb.auth.onAuthStateChange((_evt, s) => {
-    set({ authLoading: false, signedIn: !!s, email: s?.user.email ?? null });
-    if (s && currentUserId !== s.user.id) startSync(s.user.id);
-    if (!s) {
-      currentUserId = null;
-      stopSync();
+    else {
+      stopSession?.();
+      set({ accountChoice: null, lastSync: null, syncing: false });
     }
+  };
+
+  let authChanged = false;
+  const init = setTimeout(async () => {
+    const { data } = await sb.auth.getSession();
+    if (!authChanged) updateSession(data.session);
+  }, 0);
+  const { data: authSub } = sb.auth.onAuthStateChange((_evt, s) => {
+    authChanged = true;
+    updateSession(s);
   });
 
   return () => {
     disposed = true;
     clearTimeout(init);
-    if (pushTimer) clearTimeout(pushTimer);
     authSub.subscription.unsubscribe();
-    stopSync();
-    currentUserId = null;
+    stopSession?.();
+    unsubStore();
+    unsubVault();
   };
 }

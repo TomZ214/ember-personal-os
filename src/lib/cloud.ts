@@ -19,6 +19,8 @@ import type { RepeatRule } from "./types";
 
 export const DEVICE_ID_KEY = "ember-device-id";
 export const LAST_SYNC_KEY = "ember-cloud-last-sync";
+export const SYNC_OWNER_KEY = "ember-cloud-owner";
+export const SYNC_DIRTY_KEY = "ember-cloud-dirty";
 
 export function cloudConfigured(): boolean {
   return !!process.env.NEXT_PUBLIC_SUPABASE_URL && !!process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -57,7 +59,10 @@ export function deviceId(): string {
 
 /** current syncable snapshot of this device */
 export function collectCloudData(): CloudData {
-  const s = useEmber.getState();
+  return storeSnapshot(useEmber.getState(), localStorage.getItem(VAULT_STORAGE_KEY));
+}
+
+function storeSnapshot(s: ReturnType<typeof useEmber.getState>, vaultBlob: string | null): CloudData {
   return {
     tasks: s.tasks,
     events: s.events,
@@ -74,8 +79,23 @@ export function collectCloudData(): CloudData {
     learn: s.learn,
     settings: s.settings,
     completionLog: s.completionLog,
-    vaultBlob: localStorage.getItem(VAULT_STORAGE_KEY),
+    vaultBlob,
   };
+}
+
+export function emptyCloudData(): CloudData {
+  return storeSnapshot(useEmber.getInitialState(), null);
+}
+
+/** Detect local data even for installations predating the account marker. */
+export function hasLocalCloudData(): boolean {
+  const { pet, ...local } = collectCloudData();
+  const { pet: initialPet, ...initial } = emptyCloudData();
+  const petContent = (p: typeof pet) => p && ({
+    ...p, lastSeen: 0, updatedAt: 0, adoptedAt: 0,
+  });
+  return JSON.stringify(local) !== JSON.stringify(initial) ||
+    JSON.stringify(petContent(pet)) !== JSON.stringify(petContent(initialPet));
 }
 
 /** apply a remote snapshot to this device */
@@ -92,18 +112,27 @@ export interface CloudRow {
   updated_at: string;
 }
 
-export async function pushCloud(userId: string): Promise<string> {
+export async function pushCloud(
+  userId: string, data: CloudData, previous: string | null, isCurrent: () => boolean,
+  expectedOwner: string | null = userId,
+): Promise<string | null> {
   const sb = await supabase();
   if (!sb) throw new Error("cloud not configured");
-  const updated_at = new Date().toISOString();
-  const { error } = await sb.from("os_state").upsert({
-    user_id: userId,
-    device_id: deviceId(),
-    data: collectCloudData(),
-    updated_at,
-  });
-  if (error) throw new Error(error.message);
-  localStorage.setItem(LAST_SYNC_KEY, updated_at);
+  if (!isCurrent() || localStorage.getItem(SYNC_OWNER_KEY) !== expectedOwner) return null;
+
+  // A different device may write between the pull and this request.
+  const updated_at = new Date(Math.max(Date.now(), previous ? Date.parse(previous) + 1 : 0)).toISOString();
+  const row = { user_id: userId, device_id: deviceId(), data, updated_at };
+  if (previous === null) {
+    const { error } = await sb.from("os_state").insert(row);
+    if (error?.code === "23505") return null;
+    if (error) throw new Error(error.message);
+  } else {
+    const { data: updated, error } = await sb.from("os_state").update(row)
+      .eq("user_id", userId).eq("updated_at", previous).select("updated_at").maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!updated) return null;
+  }
   return updated_at;
 }
 
@@ -169,22 +198,23 @@ export interface InboxTask {
   repeat: RepeatRule | null;
 }
 
-/**
- * Claim pending quick-add tasks. Deleting first (and only keeping rows the
- * delete actually returned) means two signed-in devices can never both turn
- * the same inbox row into a task. The row id doubles as the shared_tasks id,
- * so the created task can later report its status back to the sender.
- */
-export async function claimInboxTasks(userId: string): Promise<InboxTask[]> {
+export async function readInboxTasks(userId: string): Promise<InboxTask[]> {
   const sb = await supabase();
   if (!sb) throw new Error("cloud not configured");
   const { data, error } = await sb
     .from("task_inbox")
-    .delete()
-    .eq("user_id", userId)
-    .select("id, title, notes, sender, priority, due, time, recurrence, repeat");
+    .select("id, title, notes, sender, priority, due, time, recurrence, repeat")
+    .eq("user_id", userId);
   if (error) throw new Error(error.message);
   return (data as InboxTask[]) ?? [];
+}
+
+export async function acknowledgeInboxTasks(userId: string, ids: string[], isCurrent: () => boolean): Promise<void> {
+  const sb = await supabase();
+  if (!sb) throw new Error("cloud not configured");
+  if (!isCurrent()) return;
+  const { error } = await sb.from("task_inbox").delete().eq("user_id", userId).in("id", ids);
+  if (error) throw new Error(error.message);
 }
 
 /**

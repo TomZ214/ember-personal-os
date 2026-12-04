@@ -7,8 +7,15 @@
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-const b64 = (buf: ArrayBuffer | Uint8Array) =>
-  btoa(String.fromCharCode(...new Uint8Array(buf as ArrayBuffer)));
+function b64(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let binary = "";
+  const chunkSize = 8192;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 export interface VaultBlob {
@@ -84,15 +91,23 @@ export function decryptBytes(key: CryptoKey, ivB64: string, cipher: ArrayBuffer)
 
 export const VAULT_STORAGE_KEY = "ember-vault";
 
-export function loadVaultBlob(): VaultBlob | null {
-  try {
-    const raw = localStorage.getItem(VAULT_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as VaultBlob) : null;
-  } catch {
-    return null;
-  }
+export function readVaultBlob(): string | null {
+  return localStorage.getItem(VAULT_STORAGE_KEY);
 }
 
-export function saveVaultBlob(blob: VaultBlob) {
-  localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(blob));
+export class VaultChangedError extends Error {}
+
+const vaultListeners = new Set<() => void>();
+
+export function subscribeToVaultWrites(listener: () => void): () => void {
+  vaultListeners.add(listener);
+  return () => { vaultListeners.delete(listener); };
+}
+
+export function saveVaultBlob(blob: VaultBlob, expected: string | null): string {
+  if (readVaultBlob() !== expected) throw new VaultChangedError("The vault changed. Unlock it again.");
+  const raw = JSON.stringify(blob);
+  localStorage.setItem(VAULT_STORAGE_KEY, raw);
+  for (const listener of vaultListeners) listener();
+  return raw;
 }
