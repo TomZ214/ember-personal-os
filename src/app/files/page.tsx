@@ -48,6 +48,9 @@ export default function FilesPage() {
       const map: Record<string, string> = {};
       for (const f of files.filter((f) => f.type.startsWith("image/"))) {
         const blob = await getBlob(f.id);
+        // left the page (or the list changed) while reading: a URL made now
+        // would never be revoked
+        if (!alive) return;
         if (blob) {
           const url = URL.createObjectURL(blob);
           urls.push(url);
