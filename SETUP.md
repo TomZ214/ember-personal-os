@@ -268,7 +268,10 @@ is due.
 > receive push. Add Ember to the home screen first, then open it from there.
 
 1. Run [`supabase/family.sql`](supabase/family.sql) if you haven't (it also
-   creates the `push_subscriptions` and `push_log` tables).
+   creates the `push_subscriptions` and `push_log` tables). Already set up?
+   Run [`supabase/upgrades/2026-12-push-dedupe.sql`](supabase/upgrades/2026-12-push-dedupe.sql)
+   once **before** deploying this version (safe to run twice, and the older
+   app version keeps working with it).
 2. Generate a key pair once:
 
    ```bash
@@ -298,9 +301,11 @@ is due.
 **How the schedule runs:** `netlify/functions/push-cron.mts` fires every 2
 minutes and calls `/api/cron/push`, which works out — in *your* timezone — what
 is worth a ping. Reminders use catch-up matching (they fire on the first run at
-or after the reminder moment, up to 15 min past due), so a skipped run never
-loses one. A send-once ledger (`push_log`) makes sure a retried run can never
-notify you twice. Locally there is no scheduler; you can trigger a run by hand:
+or after the reminder moment, up to 15 min past due), so a later run can catch
+up. The ledger (`push_log`) reserves each occurrence per subscription before
+sending. A confirmed rejection can be retried. If the delivery outcome is
+unclear after a timeout or crash, the reservation stays in place to prevent a
+duplicate. For a manual local run, use the following command.
 
 ```bash
 curl -H "authorization: Bearer $CRON_SECRET" http://localhost:3000/api/cron/push

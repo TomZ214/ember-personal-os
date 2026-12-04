@@ -2315,3 +2315,183 @@ test("L3: Berlin completions keep their local day when archived", () => {
     else process.env.TZ = previousTZ;
   }
 });
+
+// Push delivery deduplication across cron runs
+test("push dedupe: the schema and upgrade reserve the ledger row without an expiring lease", () => {
+  const definition = (file) => readFileSync(path.join(root, file), "utf8")
+    .match(/create or replace function public\.claim_push_delivery\([\s\S]*?\$\$;/i)?.[0];
+  const upgrade = definition("supabase/upgrades/2026-12-push-dedupe.sql");
+  assert.equal(upgrade, definition("supabase/schema.sql"));
+  assert.match(upgrade, /insert into public\.push_log \(user_id, key, sent_at, claim_id\)\s+select p_user_id, p_delivery_key, now\(\), p_claim_id/);
+  assert.match(upgrade, /on conflict \(user_id, key\) do nothing;/);
+});
+
+function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] } = {}) {
+  let now = Date.parse("2026-12-04T09:00:00Z");
+  let updates = 0;
+  const deliveries = [];
+  const claims = [];
+  const ledger = new Map();
+  const task = { id: "task", title: "Reminder", due: "2026-12-04", time: "09:00", reminder: 0 };
+  const state = { tasks: [task], settings: { notifications: { digest: false, taskReminders: true } } };
+  const devices = endpoints.map((id) => ({
+    user_id: "u", endpoint: `https://fcm.googleapis.com/${id}`, tz: "UTC", p256dh: "key", auth: "secret",
+  }));
+  const sb = {
+    async rpc(name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) {
+      assert.equal(name, "claim_push_delivery");
+      assert.equal(p_user_id, "u");
+      claims.push(p_delivery_key);
+      if (ledger.has(p_notification_key) || ledger.has(p_delivery_key)) return { data: false };
+      ledger.set(p_delivery_key, { sent_at: new Date(now).toISOString(), claim_id: p_claim_id });
+      return { data: true };
+    },
+    from(table) {
+      if (table === "push_subscriptions") return { select: async () => ({ data: devices }) };
+      if (table === "os_state") return {
+        select: () => ({ in: async () => ({ data: [{ user_id: "u", data: state }] }) }),
+      };
+      assert.equal(table, "push_log");
+      let key;
+      let finish;
+      return {
+        update(row) {
+          finish = () => {
+            updates++;
+            if (failFirstUpdate && updates === 1) return { error: { code: "write_failed" } };
+            ledger.set(key, row);
+            return {};
+          };
+          return this;
+        },
+        delete() {
+          finish = () => { ledger.delete(key); return {}; };
+          return this;
+        },
+        eq(column, value) {
+          if (column === "user_id") assert.equal(value, "u");
+          if (column === "key") key = value;
+          if (column === "claim_id") {
+            if (ledger.get(key)?.claim_id === value) return finish();
+            return {};
+          }
+          return this;
+        },
+        or: async () => ({}),
+      };
+    },
+  };
+  const { GET } = sourceLoader({
+    "@supabase/supabase-js": { createClient: () => sb },
+    "web-push": { default: {
+      setVapidDetails() {},
+      async sendNotification({ endpoint }) {
+        deliveries.push(endpoint);
+        await send?.(deliveries.length);
+      },
+    } },
+  }, {
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [now])); }
+      static now() { return now; }
+    },
+    URL,
+    console: { error() {} },
+    process: { env: {
+      ...supabaseEnv, CRON_SECRET: "secret", SUPABASE_SERVICE_ROLE_KEY: "service",
+      NEXT_PUBLIC_VAPID_PUBLIC_KEY: "public", VAPID_PRIVATE_KEY: "private",
+    } },
+  })("src/app/api/cron/push/route.ts");
+  return {
+    deliveries, ledger, claims, task,
+    advance: (minutes) => { now += minutes * 60_000; },
+    run: async () => {
+      const response = await GET(new Request("https://ember.example/api/cron/push", {
+        headers: { Authorization: "Bearer secret" },
+      }));
+      return { status: response.status, ...(await response.json()) };
+    },
+  };
+}
+
+test("push dedupe: a failed ledger update after acceptance cannot reopen the claim", async () => {
+  const cron = pushCronFixture({ failFirstUpdate: true });
+  const first = await cron.run();
+  assert.equal(first.status, 500);
+  assert.equal(first.sent, 1);
+  assert.ok([...cron.ledger.values()][0]?.sent_at);
+  cron.advance(3);
+  assert.equal((await cron.run()).sent, 0, "the previous two-minute lease would have expired");
+  assert.equal(cron.deliveries.length, 1);
+});
+
+test("push dedupe: parallel runs send once per subscription", async () => {
+  let start, resume;
+  const sending = new Promise((resolve) => { start = resolve; });
+  const paused = new Promise((resolve) => { resume = resolve; });
+  const cron = pushCronFixture({ endpoints: ["first", "second"], send: async (attempt) => {
+    if (attempt === 1) { start(); await paused; }
+  } });
+  const first = cron.run();
+  await sending;
+  const second = await cron.run();
+  resume();
+  assert.equal(second.sent, 1);
+  assert.equal((await first).sent, 1);
+  assert.deepEqual(cron.deliveries, ["https://fcm.googleapis.com/first", "https://fcm.googleapis.com/second"]);
+});
+
+test("push dedupe: a confirmed push failure allows the next run to retry", async () => {
+  const cron = pushCronFixture({ send: (attempt) => {
+    if (attempt === 1) throw { statusCode: 503 };
+  } });
+  assert.equal((await cron.run()).sent, 0);
+  assert.equal(cron.ledger.size, 0);
+  cron.advance(2);
+  assert.equal((await cron.run()).sent, 1);
+  assert.equal(cron.deliveries.length, 2);
+});
+
+test("push dedupe: equivalent date and time spellings share a delivery key", async () => {
+  const cron = pushCronFixture();
+  assert.equal((await cron.run()).sent, 1);
+  cron.task.due = "2026-12-4";
+  cron.task.time = "9:00";
+  cron.advance(2);
+  assert.equal((await cron.run()).sent, 0);
+  assert.equal(cron.claims.length, 2);
+  assert.equal(cron.claims[0], cron.claims[1]);
+  cron.task.due = "2026-12-05";
+  cron.advance(1440);
+  assert.equal((await cron.run()).sent, 1);
+  assert.notEqual(cron.claims[2], cron.claims[0]);
+});
+
+test("push dedupe: a timeout with an unknown outcome keeps the reservation", async () => {
+  const cron = pushCronFixture({ send: () => { throw new Error("Socket timeout"); } });
+  assert.equal((await cron.run()).sent, 0);
+  assert.equal(cron.ledger.size, 1);
+  cron.advance(3);
+  assert.equal((await cron.run()).sent, 0);
+  assert.equal(cron.deliveries.length, 1);
+});
+
+test("push sender: unreachable push service may be retried, an unclear outcome may not", async () => {
+  let failure;
+  const { sendPush } = sourceLoader({
+    "web-push": { default: { setVapidDetails() {}, sendNotification: async () => { throw failure; } } },
+  }, { process: { env: {} }, URL, console: { error() {} } })("src/lib/server/push.ts");
+  const send = () => sendPush({ endpoint: "https://fcm.googleapis.com/push", p256dh: "key", auth: "secret" }, { title: "Test" });
+  for (const code of ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]) {
+    failure = Object.assign(new Error(code), { code });
+    assert.equal(await send(), "failed", code);
+  }
+  for (const error of [Object.assign(new Error("reset"), { code: "ECONNRESET" }), new Error("Socket timeout"), null]) {
+    failure = error;
+    assert.equal(await send(), "unknown", String(error?.message));
+  }
+  failure = { statusCode: 500 };
+  assert.equal(await send(), "failed");
+  failure = { statusCode: 410 };
+  assert.equal(await send(), "gone");
+});
