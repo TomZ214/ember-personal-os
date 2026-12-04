@@ -212,6 +212,11 @@ OAuth/bank tokens never leave the device at all).
    **Already set up and updating?** Run each file in
    [`supabase/upgrades/`](supabase/upgrades) you haven't run yet, oldest
    first, before deploying the new version. Each is safe to run twice.
+
+   **AI with Supabase sign-in.** Before deploying the global AI rate limit,
+   run [the AI rate limit upgrade](supabase/upgrades/2026-12-ai-rate-limits.sql)
+   on existing databases and set `SUPABASE_SERVICE_ROLE_KEY` in the server
+   environment (Netlify and `.env.local` for local development).
 3. **Project Settings → API** → copy two values into `.env.local`:
 
    ```

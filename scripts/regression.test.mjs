@@ -500,6 +500,7 @@ function vaultFixture({ realCrypto = false } = {}) {
   };
   return {
     crypto, toasts, localStorage, gate, addEntry, button, input, load,
+    page: () => render(VaultPage), find,
     setEncrypt: (fn) => { encrypt = fn; },
   };
 }
@@ -1920,7 +1921,8 @@ test("H6: test push requires a verified token and uses only the user's stored ke
 
 test("M4: each AI POST verifies the token, limits the verified user and allows local mode", async () => {
   let now = Date.UTC(2026, 11, 4);
-  const env = { ...supabaseEnv, ANTHROPIC_API_KEY: "configured" };
+  const env = { ...supabaseEnv, ANTHROPIC_API_KEY: "configured", SUPABASE_SERVICE_ROLE_KEY: "service-key" };
+  const rpc = mockAiRateLimitRpc(() => now);
   let calls = 0;
   const reply = (text) => async () => { calls++; return { content: [{ type: "text", text }] }; };
   const load = sourceLoader({
@@ -1930,7 +1932,7 @@ test("M4: each AI POST verifies the token, limits the verified user and allows l
       beta = { messages: { create: reply('{"items":[]}') } };
     } },
     "@supabase/supabase-js": {
-      createClient: () => ({ auth: { getUser: async (token) => {
+      createClient: (_url, key) => key === env.SUPABASE_SERVICE_ROLE_KEY ? { rpc } : ({ auth: { getUser: async (token) => {
         const id = { alice: "u1", "alice-refreshed": "u1", bob: "u2" }[token];
         return { data: { user: id ? { id } : null } };
       } } }),
@@ -1973,6 +1975,7 @@ test("M4: each AI POST verifies the token, limits the verified user and allows l
   assert.equal(misconfigured.status, 503);
   assert.equal((await misconfigured.json()).error, "auth_not_configured");
   delete env.NEXT_PUBLIC_SUPABASE_URL;
+  delete env.SUPABASE_SERVICE_ROLE_KEY;
   for (const [route, payload] of routes) {
     assert.equal((await route.POST(post(payload))).status, 200);
   }
@@ -2316,6 +2319,269 @@ test("L3: Berlin completions keep their local day when archived", () => {
   }
 });
 
+// Quick-entry regression for dotted dates and times.
+test("quick-add distinguishes dotted times, explicit dates, and invalid values", () => {
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 4, 12]));
+    }
+  }
+  const { parseQuickEvent, parseQuickTask } = sourceLoader({}, { Date: FixedDate })("src/lib/nlp.ts");
+  const cases = [
+    ["Call 10.05", "2026-12-04", 605, "Call"],
+    ["Termin 9.12 Uhr", "2026-12-04", 552, "Termin"],
+    ["Call um 10.05", "2026-12-04", 605, "Call"],
+    ["Call 14.30", "2026-12-04", 870, "Call"],
+    ["Arzt 10.05.", "2027-05-10", 540, "Arzt"],
+    ["Arzt 10.05.2027", "2027-05-10", 540, "Arzt"],
+    ["Arzt 10.05. 9.30", "2027-05-10", 570, "Arzt"],
+    ["Arzt 10.05.2027 um 14.30", "2027-05-10", 870, "Arzt"],
+    ["Call um 10.05.", "2026-12-04", 605, "Call"],
+    ["Call at 10.05.", "2026-12-04", 605, "Call"],
+    ["Termin 9.12.Uhr", "2026-12-04", 552, "Termin"],
+    ["Termin 9.12. Uhr", "2026-12-04", 552, "Termin"],
+    ["Arzt am 10.05.", "2027-05-10", 540, "Arzt"],
+    ["Arzt am 10.05", "2027-05-10", 540, "Arzt"],
+    ["Arzt am 10.05 um 9.30", "2027-05-10", 570, "Arzt"],
+    ["Dentist on 10.05.", "2027-05-10", 540, "Dentist"],
+    ["Test 25.70 heute", "2026-12-04", 540, "Test 25.70"],
+    ["Test 24.00 9.30", "2026-12-04", 570, "Test 24.00"],
+    ["Call morgen 14:30 90min", "2026-12-05", 870, "Call", 90],
+    ["Call monday 2pm 2h", "2026-12-07", 840, "Call", 120],
+    ["Call um 9", "2026-12-04", 540, "Call"],
+    ["Call at 9", "2026-12-04", 540, "Call"],
+  ];
+  for (const [input, date, start, title, duration = 60] of cases) {
+    assert.deepEqual({ ...parseQuickEvent(input) }, { date, start, title, end: start + duration }, input);
+  }
+  assert.equal(parseQuickEvent("Test 25.70"), null);
+  assert.deepEqual({ ...parseQuickTask("Test 25.70") }, { title: "Test 25.70", due: undefined, time: undefined });
+});
+
+// Vault sync resolves encrypted conflicts by entry timestamps and retains recent deletions.
+const vaultTestPass = "vault sync test passphrase";
+const vaultTestEntry = (id, secret) => ({ id, title: id, category: "notes", username: "", secret });
+const vaultTime = (daysAgo) => new Date(Date.now() - daysAgo * 86_400_000).toISOString();
+const encryptVaultRecords = (f, records) => f.crypto.encryptVault(vaultTestPass, JSON.stringify(records));
+const readVaultRecords = async (f) => JSON.parse(await f.crypto.decryptVault(vaultTestPass, JSON.parse(f.crypto.readVaultBlob())));
+
+test("cloud conflicts preserve deletions in both directions and recover newer remote edits on unlock", async (t) => {
+  const f = syncFixture({ family: false });
+  const conflictKey = 'ember-vault-conflicts:"user"';
+  const oldEntries = ["deleted-on-b", "deleted-here", "edited-on-b", "expired-deletion"].map((id) =>
+    ({ ...vaultTestEntry(id, "old secret"), updatedAt: vaultTime(100) }),
+  );
+  const [deletedOnB, deletedHere, editedOnB, expired] = oldEntries;
+  const localDeletion = { id: deletedHere.id, deletedAt: vaultTime(2) };
+  const remoteDeletion = { id: deletedOnB.id, deletedAt: vaultTime(1) };
+  const remoteEdit = { ...editedOnB, secret: "new secret", updatedAt: vaultTime(1) };
+  const local = [deletedOnB, localDeletion, editedOnB, { id: expired.id, deletedAt: vaultTime(91) }];
+  const remote = [remoteDeletion, deletedHere, remoteEdit, expired];
+  const base = { ...f.cloud.emptyCloudData(), vaultBlob: JSON.stringify(await encryptVaultRecords(f, oldEntries)) };
+  f.setRemote("user", remoteRow(base, "2026-11-02T11:00:00Z"));
+  t.after(f.setup());
+  await f.run(0);
+  const raw = f.crypto.saveVaultBlob(await encryptVaultRecords(f, local), base.vaultBlob);
+  const remoteBlob = JSON.stringify(await encryptVaultRecords(f, remote));
+  f.emitRemote("user", remoteRow({ ...base, vaultBlob: remoteBlob }));
+  assert.equal(f.crypto.readVaultBlob(), raw);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem(conflictKey)), [remoteBlob]);
+
+  const { mergeVaultConflicts } = sourceLoader({ "@/lib/crypto": f.crypto }, { localStorage: f.localStorage })("src/lib/vaultConflicts.ts");
+  const result = await mergeVaultConflicts(vaultTestPass, await readVaultRecords(f), raw);
+  assert.equal(result.status, "mergedConflict");
+  assert.deepEqual(await readVaultRecords(f), [remoteDeletion, localDeletion, remoteEdit]);
+  assert.equal(f.localStorage.getItem(conflictKey), null);
+  await f.run(2500);
+  assert.equal(f.uploads.at(-1).data.vaultBlob, result.raw);
+});
+
+test("unlock keeps newer local entries and local ties, and a newer edit beats an older deletion", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const older = vaultTime(2);
+  const newer = vaultTime(1);
+  const local = [
+    { ...vaultTestEntry("local-newer", "local secret"), updatedAt: newer },
+    { ...vaultTestEntry("tie", "local secret"), updatedAt: newer },
+    { id: "remote-newer", deletedAt: older },
+  ];
+  const restored = { ...vaultTestEntry("remote-newer", "new secret"), updatedAt: newer };
+  const remote = [
+    { ...local[0], secret: "old secret", updatedAt: older },
+    { id: "tie", deletedAt: newer },
+    restored,
+  ];
+  f.crypto.saveVaultBlob(await encryptVaultRecords(f, local), null);
+  queueVaultConflict(JSON.stringify(await encryptVaultRecords(f, remote)));
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: vaultTestPass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  assert.deepEqual(await readVaultRecords(f), [local[0], local[1], restored]);
+});
+
+test("unlock keeps local legacy entries on ties, imports missing ones and honors timestamped edits", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const local = [vaultTestEntry("legacy", "local secret"), vaultTestEntry("dated", "local secret")];
+  const missing = vaultTestEntry("missing", "remote secret");
+  const edited = { ...local[1], secret: "remote edit", updatedAt: "2000-01-01T00:00:00.000Z" };
+  f.crypto.saveVaultBlob(await encryptVaultRecords(f, local), null);
+  queueVaultConflict(JSON.stringify(await encryptVaultRecords(f, [
+    { ...local[0], secret: "remote secret" }, edited, missing,
+  ])));
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: vaultTestPass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  assert.deepEqual(await readVaultRecords(f), [local[0], edited, missing]);
+});
+
+test("the vault hides tombstones, timestamps new entries and prunes expired tombstones on save", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const expired = { id: "expired", deletedAt: vaultTime(91) };
+  const recent = { id: "recent", deletedAt: vaultTime(89) };
+  f.crypto.saveVaultBlob(await encryptVaultRecords(f, [expired, recent]), null);
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: vaultTestPass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  const empty = () => f.find(f.page(), (node) => node.type === "empty");
+  const card = () => f.find(f.page(), (node) => node.type.name === "EntryCard");
+  assert.equal(empty().title, "vault.empty");
+  assert.equal(card(), undefined);
+
+  f.input(f.addEntry(), "vault.titlePh").onChange({ target: { value: "New entry" } });
+  f.input(f.addEntry(), "vault.secretPh").onChange({ target: { value: "new secret" } });
+  await f.button(f.addEntry(), "vault.encryptSave").onClick();
+  const [entry, ...remaining] = await readVaultRecords(f);
+  assert.equal(entry.title, "New entry");
+  assert.equal(new Date(entry.updatedAt).toISOString(), entry.updatedAt);
+  assert.deepEqual(remaining, [recent]);
+  assert.equal(card().entry.id, entry.id);
+
+  await card().onDelete();
+  const [deletion, ...retained] = await readVaultRecords(f);
+  assert.deepEqual(deletion, { id: entry.id, deletedAt: new Date(deletion.deletedAt).toISOString() });
+  assert.ok(Date.parse(deletion.deletedAt) >= Date.parse(entry.updatedAt));
+  assert.deepEqual(retained, [recent]);
+  assert.equal(empty().title, "vault.empty");
+  assert.equal(card(), undefined);
+});
+
+// Global AI rate limit
+function mockAiRateLimitRpc(now) {
+  const counts = new Map();
+  return (name, { p_user, p_limit, p_window_seconds }) => {
+    assert.equal(name, "consume_ai_request");
+    assert.equal(p_limit, 10);
+    assert.equal(p_window_seconds, 60);
+    const windowMs = p_window_seconds * 1000;
+    const windowStart = Math.floor(now() / windowMs) * windowMs;
+    const key = `${p_user}:${windowStart}`;
+    const count = (counts.get(key) ?? 0) + 1;
+    counts.set(key, count);
+    return { single: async () => ({
+      data: { allowed: count <= p_limit, window_end: new Date(windowStart + windowMs).toISOString() },
+      error: null,
+    }) };
+  };
+}
+
+function aiRateLimitFixture() {
+  const now = Date.parse("2026-12-04T12:00:15Z");
+  const env = {
+    NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: "anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "service-key",
+  };
+  const req = new Request("https://example.test/api/ai", { headers: { Authorization: "Bearer test" } });
+  const rpc = mockAiRateLimitRpc(() => now);
+  const load = (consume = rpc, environment = env) => sourceLoader({
+    "server-only": {},
+    "next/server": { NextResponse: Response },
+    "@supabase/supabase-js": {
+      createClient: (url, key) => {
+        assert.equal(url, env.NEXT_PUBLIC_SUPABASE_URL);
+        if (key === env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
+          return { auth: { getUser: async () => ({ data: { user: { id: "ai-user" } } }) } };
+        }
+        assert.equal(key, env.SUPABASE_SERVICE_ROLE_KEY);
+        return { rpc: consume };
+      },
+    },
+  }, {
+    process: { env: environment },
+    Date: class extends Date { static now() { return now; } },
+  })("src/lib/server/ai-access.ts").checkAiAccess;
+  return { load, req };
+}
+
+test("AI rate limiter allows ten requests and returns 429 with Retry-After on the eleventh", async () => {
+  const { load, req } = aiRateLimitFixture();
+  const check = load();
+  for (let i = 0; i < 10; i++) assert.equal(await check(req), null);
+  const denied = await check(req);
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get("Retry-After"), "45");
+  assert.equal((await denied.json()).error, "rate_limited");
+});
+
+test("AI access keeps no per-instance counter: two fresh modules count against the same database quota", async () => {
+  const source = readFileSync(path.join(root, "src/lib/server/ai-access.ts"), "utf8");
+  assert.doesNotMatch(source, /new Map|count\+\+|\.count\s*[+>]/, "no module-level request counter");
+  const { load, req } = aiRateLimitFixture();
+  const first = load();
+  const second = load();
+  const results = await Promise.all(Array.from({ length: 11 }, (_, i) => (i % 2 ? first : second)(req)));
+  assert.equal(results.filter((response) => response === null).length, 10);
+  assert.equal(results.find(Boolean)?.status, 429);
+});
+
+test("AI rate limiter returns 503 on RPC errors and transport exceptions", async () => {
+  const { load, req } = aiRateLimitFixture();
+  for (const single of [
+    async () => ({ data: null, error: { message: "Function missing" } }),
+    async () => { throw new Error("Database unreachable"); },
+  ]) {
+    const denied = await load(() => ({ single }))(req);
+    assert.equal(denied.status, 503);
+    assert.equal((await denied.json()).error, "rate_limit_unavailable");
+  }
+});
+
+test("AI access still works without Supabase configuration", async () => {
+  const { load, req } = aiRateLimitFixture();
+  assert.equal(await load(undefined, {})(req), null);
+});
+
+test("AI rate limit RPC grants execution only to service_role in upgrades and fresh installs", () => {
+  for (const file of ["supabase/upgrades/2026-12-ai-rate-limits.sql", "supabase/schema.sql"]) {
+    const sql = readFileSync(path.join(root, file), "utf8");
+    assert.match(sql, /revoke execute on function public\.consume_ai_request\(uuid, integer, integer\) from public, anon, authenticated;/i);
+    assert.deepEqual(
+      [...sql.matchAll(/grant\s+[^;]+?\bon\s+function\s+public\.consume_ai_request\([^)]*\)\s+to\s+([^;]+);/gi)]
+        .map((grant) => grant[1].trim()),
+      ["service_role"],
+    );
+  }
+});
+
+test("AI clients explain an unavailable rate limiter in plain words", () => {
+  const { aiErrorText } = sourceLoader({ "./cloud": { supabase: async () => null } })("src/lib/auth-headers.ts");
+  const t = (key) => `t:${key}`;
+  assert.equal(aiErrorText({ error: "rate_limit_unavailable" }, t, "fallback"), "t:ai.unavailable");
+  assert.equal(aiErrorText({ error: "rate_limited" }, t, "fallback"), "t:ai.rateLimited");
+  const i18n = readFileSync(path.join(root, "src/lib/i18n.ts"), "utf8");
+  assert.equal(i18n.match(/"ai\.unavailable":/g)?.length, 2, "English and German text");
+});
+
+test("AI access with Supabase but without the service key reports a setup error, not a brief outage", async () => {
+  const { load, req } = aiRateLimitFixture();
+  const check = load(() => { throw new Error("must not call the limiter without a key"); }, {
+    NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: "anon-key",
+  });
+  const denied = await check(req);
+  assert.equal(denied.status, 503);
+  assert.equal((await denied.json()).error, "auth_not_configured");
+});
+
 // AI access with missing or configured Supabase authentication.
 function aiAccessFixture(env) {
   const load = sourceLoader({
@@ -2328,6 +2594,9 @@ function aiAccessFixture(env) {
             data: { user: token === "valid-token" ? { id: "user" } : null },
           }),
         },
+        rpc: () => ({ single: async () => ({
+          data: { allowed: true, window_end: new Date(Date.now() + 60_000).toISOString() }, error: null,
+        }) }),
       }),
     },
   }, { process: { env } });
@@ -2351,6 +2620,7 @@ test("AI access still requires a verified session when Supabase is configured", 
     NODE_ENV: "production",
     NEXT_PUBLIC_SUPABASE_URL: "https://supabase.example.test",
     NEXT_PUBLIC_SUPABASE_ANON_KEY: "test-anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "test-service-key",
   });
   const request = (headers) => new Request("https://example.test/api/ai", { method: "POST", headers });
   assert.equal((await checkAiAccess(request()))?.status, 401);
