@@ -14,7 +14,7 @@ updates:
       timezone: Europe/Berlin
     open-pull-requests-limit: 5
     # Hold back majors that the toolchain cannot take yet:
-    # - @types/node must match the Node runtime (20 on Netlify and in CI).
+    # - @types/node must not be newer than the Node runtime on Netlify and in CI.
     # - eslint 10: plugins pulled in by eslint-config-next (react, import,
     #   jsx-a11y) only allow eslint up to 9 so far.
     # Minor and patch updates of both still come. Remove an entry once the
