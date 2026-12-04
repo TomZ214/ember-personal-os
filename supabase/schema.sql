@@ -264,8 +264,10 @@ alter table public.push_log alter column sent_at drop not null;
 alter table public.push_log add column if not exists claim_id uuid;
 alter table public.push_log add column if not exists claim_until timestamptz;
 
--- Atomically reserve an unsent delivery. A lease outlives one cron invocation
--- and lets a later run recover if that invocation stopped before finishing.
+-- Reserve the delivery before the external request. A crash or a failed
+-- finish write cannot tell us whether the push service accepted it. Keep the
+-- reservation in that case and let only a confirmed failure release its claim.
+-- Existing rows with an expiring claim also have an uncertain outcome.
 create or replace function public.claim_push_delivery(
   p_user_id uuid, p_notification_key text, p_delivery_key text, p_claim_id uuid
 ) returns boolean
@@ -273,15 +275,13 @@ language plpgsql
 set search_path = ''
 as $$
 begin
-  insert into public.push_log as log (user_id, key, sent_at, claim_id, claim_until)
-  select p_user_id, p_delivery_key, null, p_claim_id, now() + interval '2 minutes'
+  insert into public.push_log (user_id, key, sent_at, claim_id)
+  select p_user_id, p_delivery_key, now(), p_claim_id
   where not exists (
     select 1 from public.push_log
     where user_id = p_user_id and key = p_notification_key
   )
-  on conflict (user_id, key) do update
-    set claim_id = excluded.claim_id, claim_until = excluded.claim_until
-    where log.sent_at is null and log.claim_until <= now();
+  on conflict (user_id, key) do nothing;
   return found;
 end;
 $$;
