@@ -74,6 +74,9 @@ export async function sendPush(
     if (status !== undefined) return "failed";
     // The connection never reached the push service, so nothing was delivered
     // and a later run may retry. Anything else (timeout, reset) is unclear.
-    return code && NOT_CONNECTED.has(code) ? "failed" : "unknown";
+    if (code && NOT_CONNECTED.has(code)) return "failed";
+    // makes a reminder that was skipped on purpose visible in the logs
+    console.error("[push] outcome unknown, keeping claim", code ?? "no code");
+    return "unknown";
   }
 }
