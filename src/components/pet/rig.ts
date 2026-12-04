@@ -47,7 +47,7 @@ interface Leg {
 /** pose amounts, in centimetres and radians, for this cat's build */
 const T = {
   /** how far the hips come down */
-  drop: { sit: 13.5, loaf: 12.5, curl: 13.5, crouch: 8, eat: 1.5, run: 2.5 },
+  drop: { sit: 13.5, loaf: 12.5, curl: 13.5, crouch: 8, eat: 4, run: 2.5 },
   /** a sitting cat's back, from the hips */
   sitPitch: -0.62,
   /** where a paw stands, from the joint at the top of its leg */
@@ -106,6 +106,11 @@ export class CatRig {
   private vp = new THREE.Vector3();
   private vw = new THREE.Vector3();
   private e = new THREE.Euler(0, 0, 0, "YXZ");
+  /** the head's turn in the model, as rotations: see REST_TURN */
+  private turnNeck = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), REST_TURN.neck);
+  private unturnNeck = this.turnNeck.clone().invert();
+  private turnHead = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), REST_TURN.neck + REST_TURN.head);
+  private unturnHead = this.turnHead.clone().invert();
   private inv = new THREE.Matrix4();
 
   constructor(model: CatModel, coat: CoatId) {
@@ -179,14 +184,27 @@ export class CatRig {
   }
 
   /** change the coat in place: the texture loads, the lids follow */
-  setCoat(coat: CoatId) {
+  setCoat(coat: CoatId, attempt = 0) {
     this.coat = coat;
-    this.lids.setCoat(coat);
-    void loadCoat(coat).then((tex) => {
-      if (this.disposed || this.coat !== coat) return;
-      this.material.map = tex;
-      this.material.needsUpdate = true;
-    });
+    loadCoat(coat).then(
+      (tex) => {
+        if (this.disposed || this.coat !== coat) return;
+        const old = this.material.map;
+        this.material.map = tex;
+        this.material.needsUpdate = true;
+        // fur and lids change together
+        this.lids.setCoat(coat);
+        // frees the old coat on the GPU; three uploads it again if it is chosen again
+        if (old && old !== tex) old.dispose();
+      },
+      () => {
+        // offline: keep the coat shown, try again in a while
+        if (this.disposed || this.coat !== coat || attempt >= 5) return;
+        window.setTimeout(() => {
+          if (!this.disposed && this.coat === coat) this.setCoat(coat, attempt + 1);
+        }, 4000 * (attempt + 1));
+      },
+    );
   }
 
   /** the middle of the face, in world space */
@@ -227,7 +245,7 @@ export class CatRig {
     b.pelvis.position.x += Math.sin(t * 160) * 0.03 * CM * P.purr;
     this.setRot(
       b.pelvis,
-      T.sitPitch * sit + 0.02 * P.loaf + 0.32 * P.stretch + 0.06 * P.crouch + 0.1 * P.eat - 0.12 * P.leap + Math.sin(f.phase) * 0.08 * run,
+      T.sitPitch * sit + 0.02 * P.loaf + 0.32 * P.stretch + 0.06 * P.crouch + 0.25 * P.eat - 0.12 * P.leap + Math.sin(f.phase) * 0.08 * run,
       Math.sin(t * 17) * 0.12 * f.wiggle - 0.45 * P.curl * side,
       // asleep: leaning on one hip
       0.2 * P.curl * side,
@@ -237,7 +255,7 @@ export class CatRig {
     const curlYaw = 0.6 * P.curl * side;
     this.setRot(b.spine1, -0.12 * sit + 0.06 * P.stretch - 0.04 * P.crouch + curl - Math.sin(f.phase) * 0.06 * run, curlYaw + Math.sin(f.phase) * 0.03 * walk, 0);
     this.setRot(b.spine2, -0.08 * sit + 0.08 * P.stretch + curl + breath * 0.008, curlYaw, 0);
-    this.setRot(b.chest, 0.24 * sit + 0.05 * P.loaf - 0.05 * P.stretch + 0.06 * P.eat + 0.05 * P.crouch + curl, curlYaw, 0);
+    this.setRot(b.chest, 0.24 * sit + 0.05 * P.loaf - 0.05 * P.stretch + 0.25 * P.eat + 0.05 * P.crouch + curl, curlYaw, 0);
 
     /* ---- head: posture, then where it is looking ---- */
     this.root.updateMatrixWorld(true);
@@ -260,12 +278,16 @@ export class CatRig {
     const lick = P.groom * Math.sin(t * 8.5) * 0.06;
     // a meow: the head lifts a little
     const voice = clamp01(P.mouth) * 0.12;
-    const neckPitch = 0.36 * sit + 0.12 * P.loaf - 0.38 * P.stretch + 0.28 * P.crouch + 0.95 * P.eat + 0.42 * P.groom + 0.95 * P.curl - voice;
-    const headPitch = 0.22 * sit - 0.2 * P.stretch - 0.3 * P.crouch + 0.35 * P.eat + 0.3 * P.groom + 0.5 * P.curl + P.headPitch + chew + lick - voice;
+    const neckPitch = 0.36 * sit + 0.12 * P.loaf - 0.38 * P.stretch + 0.28 * P.crouch + 1.2 * P.eat + 0.42 * P.groom + 0.95 * P.curl - voice;
+    const headPitch = 0.22 * sit - 0.2 * P.stretch - 0.3 * P.crouch + 0.4 * P.eat + 0.3 * P.groom + 0.5 * P.curl + P.headPitch + chew + lick - voice;
     const neckYaw = 0.7 * P.curl * side - 0.35 * P.groom;
     const headYaw = 0.45 * P.curl * side - 0.2 * P.groom + P.headYaw;
-    this.setRot(b.neck, neckPitch + this.lookPitch * 0.4, REST_TURN.neck + neckYaw + this.lookYaw * 0.4, 0);
-    this.setRot(b.head, headPitch + this.lookPitch * 0.6, REST_TURN.head + headYaw + this.lookYaw * 0.6, P.headRoll + 0.35 * P.curl * side + P.purr * 0.1 * Math.sin(t * 0.9));
+    // posed about the cat's own axes: the model's turn is undone first (innermost),
+    // and the head's pose is taken out of the neck's turned frame
+    this.setRot(b.neck, neckPitch + this.lookPitch * 0.4, neckYaw + this.lookYaw * 0.4, 0);
+    b.neck.quaternion.multiply(this.turnNeck);
+    this.setRot(b.head, headPitch + this.lookPitch * 0.6, headYaw + this.lookYaw * 0.6, P.headRoll + 0.35 * P.curl * side + P.purr * 0.1 * Math.sin(t * 0.9));
+    b.head.quaternion.premultiply(this.unturnNeck).multiply(this.turnHead);
 
     /* ---- tail ---- */
     this.poseTail(P, f);
@@ -349,7 +371,6 @@ export class CatRig {
     const lidOpen = open * mix(1, 0.45, clamp01(P.happyEyes));
     const shut = 1 - lidOpen;
     this.lids.close.set(shut, shut);
-    this.lids.mesh.visible = shut > 0.03;
 
     /* ---- ears ---- */
     if (t > this.twitchAt) {
@@ -363,6 +384,8 @@ export class CatRig {
     for (const [ear, s] of [[b.earL, 1], [b.earR, -1]] as const) {
       const twitch = s === this.twitchSide ? tw : 0;
       this.setRot(ear, -back * 0.6 + twitch * 0.3, s * back * 0.4, s * -back * 0.45 + twitch * s * 0.12);
+      // in the face's frame, so left and right mirror about the face
+      ear.quaternion.premultiply(this.unturnHead).multiply(this.turnHead);
     }
 
     /* ---- contact shadow ---- */

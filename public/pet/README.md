@@ -51,5 +51,6 @@ All by `scripts/cat-model/` (see its README to rebuild these files):
 - normal and roughness maps reduced to 1024 × 1024; positions, normals and
   weights quantised and meshopt-compressed.
 
-These files are CC0 like their source; nothing here needs crediting, but the
-credit stays all the same.
+The source model is CC0, so no credit is required; it is given above all the
+same. The changes listed here are part of this repository and fall under its
+own terms.

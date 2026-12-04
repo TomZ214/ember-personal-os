@@ -21,7 +21,7 @@ const BALL_R = 0.05;
 
 export const LAYOUT = {
   stage: { radius: 1.1, camera: [0, 1.2, 2.85], target: [0, 0.26, -0.05], fov: 34, bed: { x: -0.82, z: -0.42 }, bowl: { x: 0.82, z: -0.18 } },
-  widget: { radius: 0.42, camera: [0, 0.72, 1.75], target: [0, 0.28, 0], fov: 31, bed: null, bowl: null },
+  widget: { radius: 0.42, camera: [0, 0.78, 1.9], target: [0, 0.33, 0], fov: 31, bed: null, bowl: null },
 } as const;
 
 interface Particle {
@@ -119,7 +119,22 @@ export class Room {
     rug.renderOrder = -2;
     this.group.add(rug);
     // the floor catches the key light's shadow (when shadows are on) and is otherwise invisible
-    const catcher = new THREE.Mesh(keep(new THREE.CircleGeometry(this.R + 0.6, 48)), keep(new THREE.ShadowMaterial({ opacity: 0.22, depthWrite: false })));
+    const catchR = this.R + 1.0;
+    const catcherMat = keep(new THREE.ShadowMaterial({ opacity: 0.22, depthWrite: false }));
+    // fades out toward its rim like the rug, so a long shadow fades instead of ending on an arc
+    catcherMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uFade = { value: new THREE.Vector2(this.R + 0.2, catchR) };
+      shader.vertexShader = shader.vertexShader
+        .replace("#include <common>", "#include <common>\nvarying vec2 vRug;")
+        .replace("#include <begin_vertex>", "#include <begin_vertex>\nvRug = position.xy;");
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying vec2 vRug;\nuniform vec2 uFade;")
+        .replace(
+          "gl_FragColor = vec4( color, opacity * ( 1.0 - getShadowMask() ) );",
+          "gl_FragColor = vec4( color, opacity * ( 1.0 - getShadowMask() ) * ( 1.0 - smoothstep( uFade.x, uFade.y, length( vRug ) ) ) );",
+        );
+    };
+    const catcher = new THREE.Mesh(keep(new THREE.CircleGeometry(catchR, 56)), catcherMat);
     catcher.rotation.x = -Math.PI / 2;
     catcher.position.y = 0.001;
     catcher.receiveShadow = true;

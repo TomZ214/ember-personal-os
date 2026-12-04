@@ -9,6 +9,7 @@ import type { CatStatus } from "./brain";
 import { LAYOUT, Room, type RoomMode } from "./room";
 import { loadCatModel, loadCoat } from "./catModel";
 import { stopPurr } from "./catSounds";
+import { Placeholder } from "./Placeholder";
 
 /**
  * The 3D view of the cat's room. Loaded only on the client and only when
@@ -53,7 +54,26 @@ export default function PetScene({ mode, laser = false, onReady, onStatus }: Pet
   const shadows = !reduced;
   const shadowSize = mode === "widget" ? 512 : 1024;
   const L = LAYOUT[mode];
-  const reach = L.radius + 0.5;
+  // as far as the floor catches shadow (room.ts), where it has faded out
+  const reach = L.radius + 1.0;
+  // the model and coat (~2 MB) load after the scene: the drawing stands in
+  // meanwhile, and if they fail (offline) it stays, and the load is tried again
+  const [load, setLoad] = useState<"loading" | "ready" | "failed">("loading");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (load !== "failed") return;
+    const retry = () => {
+      setLoad("loading");
+      setAttempt((n) => n + 1);
+    };
+    const timer = window.setTimeout(retry, 20000);
+    window.addEventListener("online", retry);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("online", retry);
+    };
+  }, [load]);
 
   useEffect(() => {
     const el = wrap.current;
@@ -107,8 +127,13 @@ export default function PetScene({ mode, laser = false, onReady, onStatus }: Pet
           <Lightformer form="rect" intensity={1.1} color="#ffdcb8" position={[-4, 1.6, 1]} rotation-y={Math.PI / 2} scale={[3, 2, 1]} />
           <Lightformer form="ring" intensity={1.4} color="#dfe8ff" position={[3, 2, 3]} scale={1.4} />
         </Environment>
-        <World mode={mode} laser={laser} onReady={onReady} onStatus={onStatus} active={onScreen && visible} />
+        <World mode={mode} laser={laser} onReady={onReady} onStatus={onStatus} active={onScreen && visible} attempt={attempt} onLoad={setLoad} />
       </Canvas>
+      {load !== "ready" && (
+        <div className="pointer-events-none absolute inset-0">
+          <Placeholder still={load === "failed"} />
+        </div>
+      )}
     </div>
   );
 }
@@ -130,7 +155,14 @@ function cssColor(name: string, fallback: string): THREE.Color {
   }
 }
 
-function World({ mode, laser = false, onReady, onStatus, active }: PetSceneProps & { active: boolean }) {
+interface WorldProps extends PetSceneProps {
+  active: boolean;
+  /** goes up to try the load again */
+  attempt: number;
+  onLoad: (state: "ready" | "failed") => void;
+}
+
+function World({ mode, laser = false, onReady, onStatus, active, attempt, onLoad }: WorldProps) {
   const scene = useThree((s) => s.scene);
   const camera = useThree((s) => s.camera);
   const gl = useThree((s) => s.gl);
@@ -143,11 +175,13 @@ function World({ mode, laser = false, onReady, onStatus, active }: PetSceneProps
   const status = useRef(onStatus);
   const ready = useRef(onReady);
   const laserOn = useRef(laser);
+  const loaded = useRef(onLoad);
 
   useEffect(() => {
     status.current = onStatus;
     ready.current = onReady;
     laserOn.current = laser;
+    loaded.current = onLoad;
   });
 
   // the room lives as long as the canvas; a new coat is the same cat.
@@ -178,8 +212,13 @@ function World({ mode, laser = false, onReady, onStatus, active }: PetSceneProps
         call: () => room_.call(),
       });
       invalidate();
-    }).catch(() => {
-      // offline and never loaded: the room stays empty, the page around it still works
+      loaded.current("ready");
+    }).catch((err) => {
+      // offline: the drawing stays and PetScene tries again; anything else is a bug
+      if (!gone) {
+        if (navigator.onLine) console.error("cat room failed to load", err);
+        loaded.current("failed");
+      }
     });
     return () => {
       gone = true;
@@ -188,7 +227,7 @@ function World({ mode, laser = false, onReady, onStatus, active }: PetSceneProps
       room.current = null;
       r.dispose();
     };
-  }, [mode, scene, camera, gl, invalidate]);
+  }, [mode, scene, camera, gl, invalidate, attempt]);
 
   useEffect(() => {
     room.current?.setCoat(coat);

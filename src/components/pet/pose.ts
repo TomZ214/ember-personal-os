@@ -26,6 +26,7 @@ export interface Pose {
   happyEyes: number;
   mouth: number;
   purr: number;
+  /** how wide the pupils are (0 slit … 1 round); the model's eyes are painted, so unused for now */
   pupil: number;
   headPitch: number;
   headYaw: number;

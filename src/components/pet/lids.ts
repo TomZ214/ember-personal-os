@@ -158,7 +158,8 @@ float lidHash(vec2 q) { return fract(sin(dot(q, vec2(127.1, 311.7))) * 43758.545
 
   const mesh = new THREE.SkinnedMesh(lidGeo, material);
   mesh.frustumCulled = false;
-  mesh.visible = false;
+  // always drawn: open, the shader discards every fragment (and its program
+  // compiles with the first frame, not at the first blink)
   parent.add(mesh);
   parent.updateMatrixWorld(true);
   mesh.bind(skeleton);
