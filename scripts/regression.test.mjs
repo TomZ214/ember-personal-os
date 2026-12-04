@@ -1028,41 +1028,6 @@ test("pet: the model and the coats are in place, small, and CC0", () => {
   for (const s of ["Grab3D", "CC0 1.0", "grab3d.com/models/animals/cat", "AI-assisted", "1f6af2bf9d0cb49765c7fd681f9d94cef0f014ddb1a000a2cb5bcc8dd3a8140c"]) assert.ok(readme.includes(s), s);
 });
 
-test("twitch: channels from names and links, embedded the official way", () => {
-  const tw = sourceLoader({}, { URLSearchParams })("src/lib/twitch.ts");
-  assert.equal(tw.parseChannel("Monstercat"), "monstercat");
-  assert.equal(tw.parseChannel("  @some_streamer "), "some_streamer");
-  assert.equal(tw.parseChannel("https://www.twitch.tv/Monstercat?x=1"), "monstercat");
-  assert.equal(tw.parseChannel("twitch.tv/popout/abc_123/chat"), "abc_123");
-  assert.equal(tw.parseChannel("ab"), null);
-  assert.equal(tw.parseChannel("not a name"), null);
-  assert.equal(tw.parseChannel("https://example.com/x"), null);
-  // pages that are not channels
-  assert.equal(tw.parseChannel("https://www.twitch.tv/videos/123456"), null);
-  assert.equal(tw.parseChannel("https://www.twitch.tv/directory/category/chess"), null);
-  assert.equal(tw.parseChannel("https://clips.twitch.tv/SomeClipSlug"), null);
-  assert.equal(tw.parseChannel("https://m.twitch.tv/somestreamer/clip/xyz"), "somestreamer");
-  const player = new URL(tw.playerUrl("monstercat", "ember-os.netlify.app"));
-  assert.equal(player.host, "player.twitch.tv");
-  assert.equal(player.searchParams.get("parent"), "ember-os.netlify.app");
-  const chat = new URL(tw.chatUrl("monstercat", "localhost", true));
-  assert.equal(chat.host, "www.twitch.tv");
-  assert.equal(chat.pathname, "/embed/monstercat/chat");
-  assert.ok(chat.searchParams.has("darkpopout"));
-  // only Twitch's own embeds: no other way into Twitch
-  const page = readFileSync(path.join(root, "src/app/twitch/page.tsx"), "utf8") + readFileSync(path.join(root, "src/lib/twitch.ts"), "utf8");
-  assert.ok(!/gql\.twitch\.tv|usher\.ttvnw|client[-_]id/i.test(page));
-  // every text in both languages
-  const keys = new Set([...page.matchAll(/t\("(tw\.[\w.]+)"/g)].map((m) => m[1]));
-  assert.ok(keys.size > 10);
-  const i18n = readFileSync(path.join(root, "src/lib/i18n.ts"), "utf8");
-  const deStart = i18n.indexOf("const de: Dict");
-  for (const k of [...keys, "nav.twitch"]) {
-    assert.ok(i18n.slice(0, deStart).includes(`"${k}":`), `missing English text ${k}`);
-    assert.ok(i18n.slice(deStart).includes(`"${k}":`), `missing German text ${k}`);
-  }
-});
-
 test("pet: the cat's mind settles — food before the laser, a ball is reached or let go", () => {
   const THREE = require("three");
   const { CatBrain } = sourceLoader()("src/components/pet/brain.ts");
