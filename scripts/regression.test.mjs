@@ -500,6 +500,7 @@ function vaultFixture({ realCrypto = false } = {}) {
   };
   return {
     crypto, toasts, localStorage, gate, addEntry, button, input, load,
+    page: () => render(VaultPage), find,
     setEncrypt: (fn) => { encrypt = fn; },
   };
 }
@@ -2316,6 +2317,151 @@ test("L3: Berlin completions keep their local day when archived", () => {
     if (previousTZ === undefined) delete process.env.TZ;
     else process.env.TZ = previousTZ;
   }
+});
+
+// Quick-entry regression for dotted dates and times.
+test("quick-add distinguishes dotted times, explicit dates, and invalid values", () => {
+  class FixedDate extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 4, 12]));
+    }
+  }
+  const { parseQuickEvent, parseQuickTask } = sourceLoader({}, { Date: FixedDate })("src/lib/nlp.ts");
+  const cases = [
+    ["Call 10.05", "2026-12-04", 605, "Call"],
+    ["Termin 9.12 Uhr", "2026-12-04", 552, "Termin"],
+    ["Call um 10.05", "2026-12-04", 605, "Call"],
+    ["Call 14.30", "2026-12-04", 870, "Call"],
+    ["Arzt 10.05.", "2027-05-10", 540, "Arzt"],
+    ["Arzt 10.05.2027", "2027-05-10", 540, "Arzt"],
+    ["Arzt 10.05. 9.30", "2027-05-10", 570, "Arzt"],
+    ["Arzt 10.05.2027 um 14.30", "2027-05-10", 870, "Arzt"],
+    ["Call um 10.05.", "2026-12-04", 605, "Call"],
+    ["Call at 10.05.", "2026-12-04", 605, "Call"],
+    ["Termin 9.12.Uhr", "2026-12-04", 552, "Termin"],
+    ["Termin 9.12. Uhr", "2026-12-04", 552, "Termin"],
+    ["Arzt am 10.05.", "2027-05-10", 540, "Arzt"],
+    ["Arzt am 10.05", "2027-05-10", 540, "Arzt"],
+    ["Arzt am 10.05 um 9.30", "2027-05-10", 570, "Arzt"],
+    ["Dentist on 10.05.", "2027-05-10", 540, "Dentist"],
+    ["Test 25.70 heute", "2026-12-04", 540, "Test 25.70"],
+    ["Test 24.00 9.30", "2026-12-04", 570, "Test 24.00"],
+    ["Call morgen 14:30 90min", "2026-12-05", 870, "Call", 90],
+    ["Call monday 2pm 2h", "2026-12-07", 840, "Call", 120],
+    ["Call um 9", "2026-12-04", 540, "Call"],
+    ["Call at 9", "2026-12-04", 540, "Call"],
+  ];
+  for (const [input, date, start, title, duration = 60] of cases) {
+    assert.deepEqual({ ...parseQuickEvent(input) }, { date, start, title, end: start + duration }, input);
+  }
+  assert.equal(parseQuickEvent("Test 25.70"), null);
+  assert.deepEqual({ ...parseQuickTask("Test 25.70") }, { title: "Test 25.70", due: undefined, time: undefined });
+});
+
+// Vault sync resolves encrypted conflicts by entry timestamps and retains recent deletions.
+const vaultTestPass = "vault sync test passphrase";
+const vaultTestEntry = (id, secret) => ({ id, title: id, category: "notes", username: "", secret });
+const vaultTime = (daysAgo) => new Date(Date.now() - daysAgo * 86_400_000).toISOString();
+const encryptVaultRecords = (f, records) => f.crypto.encryptVault(vaultTestPass, JSON.stringify(records));
+const readVaultRecords = async (f) => JSON.parse(await f.crypto.decryptVault(vaultTestPass, JSON.parse(f.crypto.readVaultBlob())));
+
+test("cloud conflicts preserve deletions in both directions and recover newer remote edits on unlock", async (t) => {
+  const f = syncFixture({ family: false });
+  const conflictKey = 'ember-vault-conflicts:"user"';
+  const oldEntries = ["deleted-on-b", "deleted-here", "edited-on-b", "expired-deletion"].map((id) =>
+    ({ ...vaultTestEntry(id, "old secret"), updatedAt: vaultTime(100) }),
+  );
+  const [deletedOnB, deletedHere, editedOnB, expired] = oldEntries;
+  const localDeletion = { id: deletedHere.id, deletedAt: vaultTime(2) };
+  const remoteDeletion = { id: deletedOnB.id, deletedAt: vaultTime(1) };
+  const remoteEdit = { ...editedOnB, secret: "new secret", updatedAt: vaultTime(1) };
+  const local = [deletedOnB, localDeletion, editedOnB, { id: expired.id, deletedAt: vaultTime(91) }];
+  const remote = [remoteDeletion, deletedHere, remoteEdit, expired];
+  const base = { ...f.cloud.emptyCloudData(), vaultBlob: JSON.stringify(await encryptVaultRecords(f, oldEntries)) };
+  f.setRemote("user", remoteRow(base, "2026-11-02T11:00:00Z"));
+  t.after(f.setup());
+  await f.run(0);
+  const raw = f.crypto.saveVaultBlob(await encryptVaultRecords(f, local), base.vaultBlob);
+  const remoteBlob = JSON.stringify(await encryptVaultRecords(f, remote));
+  f.emitRemote("user", remoteRow({ ...base, vaultBlob: remoteBlob }));
+  assert.equal(f.crypto.readVaultBlob(), raw);
+  assert.deepEqual(JSON.parse(f.localStorage.getItem(conflictKey)), [remoteBlob]);
+
+  const { mergeVaultConflicts } = sourceLoader({ "@/lib/crypto": f.crypto }, { localStorage: f.localStorage })("src/lib/vaultConflicts.ts");
+  const result = await mergeVaultConflicts(vaultTestPass, await readVaultRecords(f), raw);
+  assert.equal(result.status, "mergedConflict");
+  assert.deepEqual(await readVaultRecords(f), [remoteDeletion, localDeletion, remoteEdit]);
+  assert.equal(f.localStorage.getItem(conflictKey), null);
+  await f.run(2500);
+  assert.equal(f.uploads.at(-1).data.vaultBlob, result.raw);
+});
+
+test("unlock keeps newer local entries and local ties, and a newer edit beats an older deletion", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const older = vaultTime(2);
+  const newer = vaultTime(1);
+  const local = [
+    { ...vaultTestEntry("local-newer", "local secret"), updatedAt: newer },
+    { ...vaultTestEntry("tie", "local secret"), updatedAt: newer },
+    { id: "remote-newer", deletedAt: older },
+  ];
+  const restored = { ...vaultTestEntry("remote-newer", "new secret"), updatedAt: newer };
+  const remote = [
+    { ...local[0], secret: "old secret", updatedAt: older },
+    { id: "tie", deletedAt: newer },
+    restored,
+  ];
+  f.crypto.saveVaultBlob(await encryptVaultRecords(f, local), null);
+  queueVaultConflict(JSON.stringify(await encryptVaultRecords(f, remote)));
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: vaultTestPass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  assert.deepEqual(await readVaultRecords(f), [local[0], local[1], restored]);
+});
+
+test("unlock keeps local legacy entries on ties, imports missing ones and honors timestamped edits", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const { queueVaultConflict } = f.load("src/lib/vaultConflicts.ts");
+  const local = [vaultTestEntry("legacy", "local secret"), vaultTestEntry("dated", "local secret")];
+  const missing = vaultTestEntry("missing", "remote secret");
+  const edited = { ...local[1], secret: "remote edit", updatedAt: "2000-01-01T00:00:00.000Z" };
+  f.crypto.saveVaultBlob(await encryptVaultRecords(f, local), null);
+  queueVaultConflict(JSON.stringify(await encryptVaultRecords(f, [
+    { ...local[0], secret: "remote secret" }, edited, missing,
+  ])));
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: vaultTestPass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  assert.deepEqual(await readVaultRecords(f), [local[0], edited, missing]);
+});
+
+test("the vault hides tombstones, timestamps new entries and prunes expired tombstones on save", async () => {
+  const f = vaultFixture({ realCrypto: true });
+  const expired = { id: "expired", deletedAt: vaultTime(91) };
+  const recent = { id: "recent", deletedAt: vaultTime(89) };
+  f.crypto.saveVaultBlob(await encryptVaultRecords(f, [expired, recent]), null);
+  f.input(f.gate(), "vault.masterPass").onChange({ target: { value: vaultTestPass } });
+  await f.button(f.gate(), "vault.unlock").onClick();
+  const empty = () => f.find(f.page(), (node) => node.type === "empty");
+  const card = () => f.find(f.page(), (node) => node.type.name === "EntryCard");
+  assert.equal(empty().title, "vault.empty");
+  assert.equal(card(), undefined);
+
+  f.input(f.addEntry(), "vault.titlePh").onChange({ target: { value: "New entry" } });
+  f.input(f.addEntry(), "vault.secretPh").onChange({ target: { value: "new secret" } });
+  await f.button(f.addEntry(), "vault.encryptSave").onClick();
+  const [entry, ...remaining] = await readVaultRecords(f);
+  assert.equal(entry.title, "New entry");
+  assert.equal(new Date(entry.updatedAt).toISOString(), entry.updatedAt);
+  assert.deepEqual(remaining, [recent]);
+  assert.equal(card().entry.id, entry.id);
+
+  await card().onDelete();
+  const [deletion, ...retained] = await readVaultRecords(f);
+  assert.deepEqual(deletion, { id: entry.id, deletedAt: new Date(deletion.deletedAt).toISOString() });
+  assert.ok(Date.parse(deletion.deletedAt) >= Date.parse(entry.updatedAt));
+  assert.deepEqual(retained, [recent]);
+  assert.equal(empty().title, "vault.empty");
+  assert.equal(card(), undefined);
 });
 
 // Global AI rate limit
