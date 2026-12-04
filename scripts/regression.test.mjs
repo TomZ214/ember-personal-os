@@ -2992,9 +2992,10 @@ test("Node version is pinned to the same major on Netlify, in CI and in package.
   }
   assert.equal(JSON.parse(read("package.json")).engines.node, `>=${netlify}`);
   // what the dependencies need must fit the pinned major
-  for (const dep of ["web-push", "@supabase/supabase-js", "next"]) {
+  for (const dep of ["web-push", "@supabase/supabase-js", "camera-controls", "next"]) {
     const range = JSON.parse(read(`node_modules/${dep}/package.json`)).engines?.node ?? "";
-    const min = Number(range.match(/(\d+)/)?.[1] ?? 0);
+    // lowest major any "||" branch accepts, e.g. "^20.19.0 || >=22.12.0" -> 20
+    const min = Math.min(...range.split("||").map((part) => Number(part.match(/(\d+)/)?.[1] ?? 0)));
     assert.ok(min <= Number(netlify), `${dep} needs node ${range}`);
   }
 });
