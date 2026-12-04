@@ -3041,3 +3041,24 @@ test("Node version is pinned to the same major on Netlify, in CI and in package.
     assert.ok(min <= Number(netlify), `${dep} needs node ${range}`);
   }
 });
+
+// Desktop: a committed Cargo.lock whose Tauri crates match the npm packages
+// (the Tauri CLI refuses mismatched major.minor), and a manual workflow run
+// that can never publish a release installed apps would pick up.
+test("desktop build is reproducible and a manual run only creates a draft", () => {
+  const read = (file) => readFileSync(path.join(root, file), "utf8");
+  const lock = read("src-tauri/Cargo.lock");
+  const crate = (name) => lock.match(new RegExp(`\\[\\[package\\]\\]\\nname = "${name}"\\nversion = "(\\d+\\.\\d+)\\.`))?.[1];
+  const pkg = JSON.parse(read("package.json"));
+  const npm = (name) => (pkg.dependencies[name] ?? pkg.devDependencies[name])?.match(/(\d+\.\d+)/)?.[1];
+  assert.equal(crate("tauri"), npm("@tauri-apps/api"), "tauri crate vs @tauri-apps/api");
+  for (const plugin of ["updater", "notification", "process", "autostart", "opener"]) {
+    assert.equal(crate(`tauri-plugin-${plugin}`), npm(`@tauri-apps/plugin-${plugin}`), plugin);
+  }
+  assert.doesNotMatch(read("src-tauri/.gitignore"), /Cargo\.lock/);
+
+  const workflow = read(".github/workflows/desktop-release.yml");
+  assert.match(workflow, /workflow_dispatch/);
+  assert.match(workflow, /releaseDraft: \$\{\{ github\.event_name == 'workflow_dispatch' \}\}/);
+  assert.match(workflow, /tagName: \$\{\{ github\.event_name == 'workflow_dispatch' && format\('desktop-test-\{0\}', github\.run_number\) \|\| github\.ref_name \}\}/);
+});
