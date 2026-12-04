@@ -2807,3 +2807,57 @@ test("push sender: unreachable push service may be retried, an unclear outcome m
   failure = { statusCode: 410 };
   assert.equal(await send(), "gone");
 });
+
+// Inbox receipts are bounded, reconciled with the source and scoped to the account.
+test("inbox receipts retain the newest 500 IDs across hydration and imports", () => {
+  const localStorage = storage();
+  const ids = Array.from({ length: 502 }, (_, i) => `inbox-${i}`);
+  localStorage.setItem("ember-os", JSON.stringify({
+    version: 3,
+    state: { importedInboxIds: Object.fromEntries(ids.slice(0, -1).map((id) => [id, true])) },
+  }));
+  const f = syncFixture({ localStorage });
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), ids.slice(1, -1));
+  f.state.addTask({ title: "Newest task", sharedId: ids.at(-1) });
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), ids.slice(2));
+  assert.deepEqual(Object.keys(JSON.parse(localStorage.getItem("ember-os")).state.importedInboxIds), ids.slice(2));
+});
+
+test("legacy inbox receipts prevent reimport while offered and disappear when cleared", async () => {
+  const localStorage = storage();
+  localStorage.setItem("ember-os", JSON.stringify({
+    version: 3,
+    state: { importedInboxIds: ["family-task", "no-longer-offered"] },
+  }));
+  const f = syncFixture({ localStorage });
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), ["family-task", "no-longer-offered"]);
+  f.setAcknowledge(async () => { throw new Error("retry later"); });
+  const cleanup = f.setup();
+  await f.run(0);
+  assert.equal(f.state.tasks.length, 0);
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), ["family-task"]);
+  f.setAcknowledge(async () => {});
+  await f.api.cloudSyncNow();
+  assert.equal(f.state.tasks.length, 0);
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), []);
+  cleanup();
+});
+
+test("startFresh clears inbox receipts before the new account starts syncing", async () => {
+  const f = syncFixture({ family: false });
+  const cleanup = f.setup();
+  await f.run(0);
+  f.useEmber.setState({ importedInboxIds: { "old-account": true } });
+  f.signIn("new-user");
+  await f.run(0);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice?.accountId, "new-user");
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), ["old-account"]);
+  let receiptsAtUpload;
+  f.setBeforePush(async () => {
+    receiptsAtUpload = JSON.parse(f.localStorage.getItem("ember-os")).state.importedInboxIds;
+  });
+  await f.api.startFresh();
+  assert.deepEqual(Object.keys(receiptsAtUpload), []);
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), []);
+  cleanup();
+});
