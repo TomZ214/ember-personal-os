@@ -18,6 +18,10 @@ npm run build    # production build (all routes prerender statically)
 On first launch Ember seeds itself with realistic demo data so every screen feels
 alive. Restore or erase it any time under **Settings → Data**.
 
+## Checks
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and every push to `main` (Ubuntu, Node 20): `npm ci`, `npm test`, `npx tsc --noEmit`, `npx eslint .`, and `npx next build`. No secrets.
+
 ## The idea
 
 - **Local-first, private by default.** No account, no server, no tracking. Data lives

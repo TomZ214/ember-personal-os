@@ -1,0 +1,67 @@
+name: CI
+
+# Tests, types, lint, and a production build on every pull request and on main.
+# The build does not read integration keys. COMMIT_REF is optional: next.config.ts
+# falls back to "development" for NEXT_PUBLIC_APP_REVISION.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+# Pull requests share one group per branch, so a new push cancels the old run.
+# Each push to main is its own group and is never cancelled. cancel-in-progress
+# alone is not enough: GitHub still drops an older pending run in the same group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          # Next.js 16 needs >=20.9. Same major as desktop-release.yml; @types/node is ^20.
+          node-version: 20
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # Persist .next/cache between builds. Must run before npm ci so the key
+      # hashes source files only, not node_modules.
+      # https://nextjs.org/docs/app/guides/ci-build-caching
+      - name: Restore Next.js build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.next/cache
+          key: ${{ runner.os }}-nextjs-${{ hashFiles('**/package-lock.json') }}-${{ hashFiles('**/*.js', '**/*.jsx', '**/*.ts', '**/*.tsx') }}
+          restore-keys: |
+            ${{ runner.os }}-nextjs-${{ hashFiles('**/package-lock.json') }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npx eslint .
+
+      - name: Production build
+        run: npx next build
