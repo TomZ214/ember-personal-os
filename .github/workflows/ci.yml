@@ -9,10 +9,12 @@ on:
     branches:
       - main
 
-# A newer push to the same branch cancels the run it replaces.
+# Pull requests share one group per branch, so a new push cancels the old run.
+# Each push to main is its own group and is never cancelled. cancel-in-progress
+# alone is not enough: GitHub still drops an older pending run in the same group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
