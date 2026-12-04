@@ -2985,7 +2985,7 @@ test("quick-add removes prefixes and treats am as a location word when text foll
   }
 });
 
-// Review: outlying vault timestamps cannot displace credible edits or extend retention.
+// Review: a fast device clock is capped at now + 5 minutes, so it cannot win every later merge or keep tombstones forever.
 test("vault caps timestamps from a fast clock at now + 5 minutes, on disk too", async () => {
   let now = Date.parse("2026-12-04T12:00:00Z");
   const load = sourceLoader({}, {
