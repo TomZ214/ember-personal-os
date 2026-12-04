@@ -1,0 +1,44 @@
+# Dependabot: weekly update PRs for the three dependency ecosystems in this repo.
+# Minor and patch updates are grouped into one PR per ecosystem so the list stays short;
+# major updates arrive one by one, because they can break things. Security
+# updates are separate and come immediately once enabled in the repo settings.
+version: 2
+updates:
+  # Web app (Next.js, React, Supabase, ...): package.json / package-lock.json
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+
+  # Workflows in .github/workflows (actions/checkout, actions/setup-node, ...)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+
+  # Desktop shell (Tauri): src-tauri/Cargo.toml
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
