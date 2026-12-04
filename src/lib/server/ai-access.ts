@@ -20,11 +20,25 @@ const notConfigured = () => NextResponse.json(
   { status: 503 },
 );
 
-export async function checkAiAccess(req: Request): Promise<Response | null> {
+function aiAccessSettings() {
   const mode = supabaseAuthMode();
   // Without Supabase the routes stay open only in local development. In
   // production a forgotten env var must not open them to everyone.
-  if (mode === "disabled" && process.env.NODE_ENV !== "production") return null;
+  return {
+    mode,
+    local: mode === "disabled" && process.env.NODE_ENV !== "production",
+    key: mode === "configured" ? process.env.SUPABASE_SERVICE_ROLE_KEY : undefined,
+  };
+}
+
+export function aiAccessConfigured(): boolean {
+  const { local, key } = aiAccessSettings();
+  return local || !!key;
+}
+
+export async function checkAiAccess(req: Request): Promise<Response | null> {
+  const { mode, local, key } = aiAccessSettings();
+  if (local) return null;
   if (mode !== "configured") return notConfigured();
 
   const session = await verifiedSupabaseSession(req);
@@ -34,7 +48,6 @@ export async function checkAiAccess(req: Request): Promise<Response | null> {
 
   // Without the service key the global limit cannot run at all. That is a
   // lasting setup error, not a brief outage, so say so (and stay closed).
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!key) {
     console.error("[ai] SUPABASE_SERVICE_ROLE_KEY is missing; the AI rate limit cannot run");
     return notConfigured();
