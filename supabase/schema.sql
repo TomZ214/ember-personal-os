@@ -1,7 +1,7 @@
 -- Ember cloud sync — run this once in Supabase: SQL Editor → New query → Run.
 --
 -- One row per user holding the syncable snapshot (tasks, events, notes,
--- habits, goals, finance, contacts, mails, settings, encrypted vault blob).
+-- habits, goals, finance, mails, settings, encrypted vault blob).
 -- Row-level security guarantees every query is scoped to auth.uid() —
 -- no user can ever read or write another user's row.
 
