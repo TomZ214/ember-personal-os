@@ -1920,7 +1920,8 @@ test("H6: test push requires a verified token and uses only the user's stored ke
 
 test("M4: each AI POST verifies the token, limits the verified user and allows local mode", async () => {
   let now = Date.UTC(2026, 11, 4);
-  const env = { ...supabaseEnv, ANTHROPIC_API_KEY: "configured" };
+  const env = { ...supabaseEnv, ANTHROPIC_API_KEY: "configured", SUPABASE_SERVICE_ROLE_KEY: "service-key" };
+  const rpc = mockAiRateLimitRpc(() => now);
   let calls = 0;
   const reply = (text) => async () => { calls++; return { content: [{ type: "text", text }] }; };
   const load = sourceLoader({
@@ -1930,7 +1931,7 @@ test("M4: each AI POST verifies the token, limits the verified user and allows l
       beta = { messages: { create: reply('{"items":[]}') } };
     } },
     "@supabase/supabase-js": {
-      createClient: () => ({ auth: { getUser: async (token) => {
+      createClient: (_url, key) => key === env.SUPABASE_SERVICE_ROLE_KEY ? { rpc } : ({ auth: { getUser: async (token) => {
         const id = { alice: "u1", "alice-refreshed": "u1", bob: "u2" }[token];
         return { data: { user: id ? { id } : null } };
       } } }),
@@ -1973,6 +1974,7 @@ test("M4: each AI POST verifies the token, limits the verified user and allows l
   assert.equal(misconfigured.status, 503);
   assert.equal((await misconfigured.json()).error, "auth_not_configured");
   delete env.NEXT_PUBLIC_SUPABASE_URL;
+  delete env.SUPABASE_SERVICE_ROLE_KEY;
   for (const [route, payload] of routes) {
     assert.equal((await route.POST(post(payload))).status, 200);
   }
@@ -2314,4 +2316,109 @@ test("L3: Berlin completions keep their local day when archived", () => {
     if (previousTZ === undefined) delete process.env.TZ;
     else process.env.TZ = previousTZ;
   }
+});
+
+// Global AI rate limit
+function mockAiRateLimitRpc(now) {
+  const counts = new Map();
+  return (name, { p_user, p_limit, p_window_seconds }) => {
+    assert.equal(name, "consume_ai_request");
+    assert.equal(p_limit, 10);
+    assert.equal(p_window_seconds, 60);
+    const windowMs = p_window_seconds * 1000;
+    const windowStart = Math.floor(now() / windowMs) * windowMs;
+    const key = `${p_user}:${windowStart}`;
+    const count = (counts.get(key) ?? 0) + 1;
+    counts.set(key, count);
+    return { single: async () => ({
+      data: { allowed: count <= p_limit, window_end: new Date(windowStart + windowMs).toISOString() },
+      error: null,
+    }) };
+  };
+}
+
+function aiRateLimitFixture() {
+  const now = Date.parse("2026-12-04T12:00:15Z");
+  const env = {
+    NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: "anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "service-key",
+  };
+  const req = new Request("https://example.test/api/ai", { headers: { Authorization: "Bearer test" } });
+  const rpc = mockAiRateLimitRpc(() => now);
+  const load = (consume = rpc, environment = env) => sourceLoader({
+    "server-only": {},
+    "next/server": { NextResponse: Response },
+    "@supabase/supabase-js": {
+      createClient: (url, key) => {
+        assert.equal(url, env.NEXT_PUBLIC_SUPABASE_URL);
+        if (key === env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
+          return { auth: { getUser: async () => ({ data: { user: { id: "ai-user" } } }) } };
+        }
+        assert.equal(key, env.SUPABASE_SERVICE_ROLE_KEY);
+        return { rpc: consume };
+      },
+    },
+  }, {
+    process: { env: environment },
+    Date: class extends Date { static now() { return now; } },
+  })("src/lib/server/ai-access.ts").checkAiAccess;
+  return { load, req };
+}
+
+test("AI rate limiter allows ten requests and returns 429 with Retry-After on the eleventh", async () => {
+  const { load, req } = aiRateLimitFixture();
+  const check = load();
+  for (let i = 0; i < 10; i++) assert.equal(await check(req), null);
+  const denied = await check(req);
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get("Retry-After"), "45");
+  assert.equal((await denied.json()).error, "rate_limited");
+});
+
+test("fresh AI access modules share the database quota", async () => {
+  const { load, req } = aiRateLimitFixture();
+  const first = load();
+  const second = load();
+  const results = await Promise.all(Array.from({ length: 11 }, (_, i) => (i % 2 ? first : second)(req)));
+  assert.equal(results.filter((response) => response === null).length, 10);
+  assert.equal(results.find(Boolean)?.status, 429);
+});
+
+test("AI rate limiter returns 503 on RPC errors and transport exceptions", async () => {
+  const { load, req } = aiRateLimitFixture();
+  for (const single of [
+    async () => ({ data: null, error: { message: "Function missing" } }),
+    async () => { throw new Error("Database unreachable"); },
+  ]) {
+    const denied = await load(() => ({ single }))(req);
+    assert.equal(denied.status, 503);
+    assert.equal((await denied.json()).error, "rate_limit_unavailable");
+  }
+});
+
+test("AI access still works without Supabase configuration", async () => {
+  const { load, req } = aiRateLimitFixture();
+  assert.equal(await load(undefined, {})(req), null);
+});
+
+test("AI rate limit RPC grants execution only to service_role in upgrades and fresh installs", () => {
+  for (const file of ["supabase/upgrades/2026-12-ai-rate-limits.sql", "supabase/schema.sql"]) {
+    const sql = readFileSync(path.join(root, file), "utf8");
+    assert.match(sql, /revoke execute on function public\.consume_ai_request\(uuid, integer, integer\) from public, anon, authenticated;/i);
+    assert.deepEqual(
+      [...sql.matchAll(/grant\s+[^;]+?\bon\s+function\s+public\.consume_ai_request\([^)]*\)\s+to\s+([^;]+);/gi)]
+        .map((grant) => grant[1].trim()),
+      ["service_role"],
+    );
+  }
+});
+
+test("AI clients explain an unavailable rate limiter in plain words", () => {
+  const { aiErrorText } = sourceLoader({ "./cloud": { supabase: async () => null } })("src/lib/auth-headers.ts");
+  const t = (key) => `t:${key}`;
+  assert.equal(aiErrorText({ error: "rate_limit_unavailable" }, t, "fallback"), "t:ai.unavailable");
+  assert.equal(aiErrorText({ error: "rate_limited" }, t, "fallback"), "t:ai.rateLimited");
+  const i18n = readFileSync(path.join(root, "src/lib/i18n.ts"), "utf8");
+  assert.equal(i18n.match(/"ai\.unavailable":/g)?.length, 2, "English and German text");
 });
