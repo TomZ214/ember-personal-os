@@ -3062,3 +3062,14 @@ test("desktop build is reproducible and a manual run only creates a draft", () =
   assert.match(workflow, /releaseDraft: \$\{\{ github\.event_name == 'workflow_dispatch' \}\}/);
   assert.match(workflow, /tagName: \$\{\{ github\.event_name == 'workflow_dispatch' && format\('desktop-test-\{0\}', github\.run_number\) \|\| github\.ref_name \}\}/);
 });
+
+// eslint-config-next is released together with next; a mismatch lints against the wrong rules.
+test("eslint-config-next is pinned to the same version as next", () => {
+  const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.match(pkg.dependencies.next, /^\d+\.\d+\.\d+$/, "next is pinned exactly");
+  assert.equal(pkg.devDependencies["eslint-config-next"], pkg.dependencies.next);
+  const lock = JSON.parse(readFileSync(path.join(root, "package-lock.json"), "utf8")).packages;
+  assert.equal(lock["node_modules/next"].version, pkg.dependencies.next);
+  assert.equal(lock["node_modules/eslint-config-next"].version, pkg.dependencies.next);
+  assert.equal(lock["node_modules/@next/eslint-plugin-next"].version, pkg.dependencies.next);
+});
