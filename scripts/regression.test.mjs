@@ -2944,6 +2944,14 @@ test("push claim SQL: all files install the same non-expiring claim function", (
   const files = ["supabase/schema.sql", "supabase/upgrades/2026-12-push-delivery-claims.sql", "supabase/upgrades/2026-12-push-dedupe.sql"];
   const bodies = files.map((file) => {
     const sql = readFileSync(path.join(root, file), "utf8");
+    // Only the push cron (service role) may claim deliveries.
+    assert.match(sql, /revoke execute on function public\.claim_push_delivery\(uuid, text, text, uuid\) from public, anon, authenticated;/, `${file} revokes claim_push_delivery`);
+    assert.match(sql, /grant execute on function public\.claim_push_delivery\(uuid, text, text, uuid\) to service_role;/, `${file} grants it to service_role`);
+    if (file.includes("/upgrades/")) {
+      // A half-applied upgrade must not stay behind if one statement fails.
+      assert.match(sql, /^begin;$/m, `${file} runs in a transaction`);
+      assert.match(sql.trimEnd(), /\ncommit;$/, `${file} commits at the end`);
+    }
     const match = sql.match(/create or replace function public\.claim_push_delivery\([\s\S]*?\n\$\$;/);
     assert.ok(match, `${file} defines claim_push_delivery`);
     return match[0].replace(/\s+/g, " ");

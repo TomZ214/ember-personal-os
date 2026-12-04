@@ -9,6 +9,8 @@
 -- installs the same reserve-before-send function as 2026-12-push-dedupe.sql,
 -- so the two files can run in either order and end in the same state.
 
+begin;
+
 alter table public.push_log alter column sent_at drop not null;
 alter table public.push_log add column if not exists claim_id uuid;
 alter table public.push_log add column if not exists claim_until timestamptz;
@@ -37,3 +39,5 @@ $$;
 
 revoke execute on function public.claim_push_delivery(uuid, text, text, uuid) from public, anon, authenticated;
 grant execute on function public.claim_push_delivery(uuid, text, text, uuid) to service_role;
+
+commit;
