@@ -39,3 +39,30 @@ Der Besitzer will es so: **Codex** baut das Backend, **Claude** kümmert sich um
 - Arbeite am Backend und lass Design und UI unangetastet, außer es ist ausdrücklich verlangt.
 - Ändere nur Dateien im Arbeitsverzeichnis. Nicht committen und nicht pushen, das übernimmt Claude nach der Prüfung.
 - Halte die Regeln oben ein: Next.js-Doku in `node_modules/next/dist/docs/` lesen, Lern-Paket-IDs nie ändern.
+
+# Modellwahl: so günstig wie möglich, so stark wie nötig
+
+Der Besitzer will keine Tokens verschwenden. Bei jeder Aufgabe nach Schwere entscheiden, welches Modell sie bekommt.
+
+**Claude:**
+- **Hauptsitzung:** planen, Design-Entscheidungen treffen, schwierige Fehler suchen, Ergebnisse prüfen und mit dem Besitzer reden.
+- **Sonnet-Agent** (`model: "sonnet"`), für klar umrissene Aufgaben ohne große Entscheidungen:
+  - kleine UI-Korrekturen nach genauer Vorgabe;
+  - Texte und Übersetzungen;
+  - Tests ergänzen;
+  - Screenshots machen und beschreiben;
+  - Doku nachziehen.
+- **Haiku-Agent** (`model: "haiku"`), für Mechanisches:
+  - suchen, auflisten, nachschlagen;
+  - einfache Umbenennungen;
+  - Dateien zusammenfassen.
+- **Nicht delegieren, was in ein, zwei Schritten erledigt ist.** Ein Agent startet ohne Vorwissen und muss sich erst einlesen. Bei Kleinigkeiten ist das teurer, als es selbst zu machen.
+- **Auftrag an einen Agenten:** Er braucht alles, was er wissen muss, also Dateien, Ziel und wie geprüft wird. Sein Ergebnis prüft die Hauptsitzung, bevor es committet wird.
+
+**Codex** (Backend), über `codex:codex-rescue` bzw. `codex-companion.mjs task`:
+- **Kleine, klare Backend-Aufgaben:** `--model gpt-5.4-mini`, für ganz Einfaches `--model spark`.
+- **Normale Aufgaben:** Codex-Standardmodell, also kein `--model`.
+- **Nur für schwierige Aufgaben** wie Sync-Konflikte, Verschlüsselung oder Datenmigrationen: zusätzlich `--effort high`, im Ausnahmefall `xhigh`.
+- **Reviews:** `/codex:review` nur bei größeren Backend-Änderungen, nicht bei jeder Kleinigkeit.
+
+Diese Regel ist die ausdrückliche Erlaubnis des Besitzers, Agenten und Codex-Modelle so zu wählen. Dafür muss nicht jedes Mal nachgefragt werden.
