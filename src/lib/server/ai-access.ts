@@ -10,8 +10,8 @@ let nextCleanup = 0;
 
 export async function checkAiAccess(req: Request): Promise<Response | null> {
   const mode = supabaseAuthMode();
-  if (mode === "disabled") return null;
-  if (mode === "misconfigured") {
+  if (mode === "disabled" && process.env.NODE_ENV !== "production") return null;
+  if (mode !== "configured") {
     return NextResponse.json(
       { error: "auth_not_configured", message: "AI sign-in is not configured on the server." },
       { status: 503 },
