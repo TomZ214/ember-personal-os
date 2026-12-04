@@ -22,8 +22,10 @@ const notConfigured = () => NextResponse.json(
 
 export async function checkAiAccess(req: Request): Promise<Response | null> {
   const mode = supabaseAuthMode();
-  if (mode === "disabled") return null;
-  if (mode === "misconfigured") return notConfigured();
+  // Without Supabase the routes stay open only in local development. In
+  // production a forgotten env var must not open them to everyone.
+  if (mode === "disabled" && process.env.NODE_ENV !== "production") return null;
+  if (mode !== "configured") return notConfigured();
 
   const session = await verifiedSupabaseSession(req);
   if (!session) {

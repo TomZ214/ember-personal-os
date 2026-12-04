@@ -2581,3 +2581,49 @@ test("AI access with Supabase but without the service key reports a setup error,
   assert.equal(denied.status, 503);
   assert.equal((await denied.json()).error, "auth_not_configured");
 });
+
+// AI access with missing or configured Supabase authentication.
+function aiAccessFixture(env) {
+  const load = sourceLoader({
+    "server-only": {},
+    "next/server": { NextResponse: Response },
+    "@supabase/supabase-js": {
+      createClient: () => ({
+        auth: {
+          getUser: async (token) => ({
+            data: { user: token === "valid-token" ? { id: "user" } : null },
+          }),
+        },
+        rpc: () => ({ single: async () => ({
+          data: { allowed: true, window_end: new Date(Date.now() + 60_000).toISOString() }, error: null,
+        }) }),
+      }),
+    },
+  }, { process: { env } });
+  return load("src/lib/server/ai-access.ts").checkAiAccess;
+}
+
+test("AI access returns 503 when Supabase is disabled in production", async () => {
+  const checkAiAccess = aiAccessFixture({ NODE_ENV: "production" });
+  const response = await checkAiAccess(new Request("https://example.test/api/ai", { method: "POST" }));
+  assert.equal(response?.status, 503);
+  assert.equal((await response.json()).error, "auth_not_configured");
+});
+
+test("AI access stays open when Supabase is disabled in development", async () => {
+  const checkAiAccess = aiAccessFixture({ NODE_ENV: "development" });
+  assert.equal(await checkAiAccess(new Request("https://example.test/api/ai", { method: "POST" })), null);
+});
+
+test("AI access still requires a verified session when Supabase is configured", async () => {
+  const checkAiAccess = aiAccessFixture({
+    NODE_ENV: "production",
+    NEXT_PUBLIC_SUPABASE_URL: "https://supabase.example.test",
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: "test-anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "test-service-key",
+  });
+  const request = (headers) => new Request("https://example.test/api/ai", { method: "POST", headers });
+  assert.equal((await checkAiAccess(request()))?.status, 401);
+  assert.equal((await checkAiAccess(request({ authorization: "Bearer invalid-token" })))?.status, 401);
+  assert.equal(await checkAiAccess(request({ authorization: "Bearer valid-token" })), null);
+});
