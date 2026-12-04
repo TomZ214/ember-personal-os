@@ -1143,3 +1143,240 @@ test("store selectors never hand back a fresh array or object (that re-renders f
   }
   assert.deepEqual(offenders, []);
 });
+
+test("learn: the slide's bank adds up, answers read German input, and both roundings count", () => {
+  const L = sourceLoader({}, { Intl })("src/lib/learn/controlling.ts");
+  const b = L.SLIDE_BANK;
+  // Folie 8 and 9
+  const euro = Object.fromEntries(L.EURO_STEPS.map((s) => [s.id, L.euroValue(s, b)]));
+  assert.deepEqual(euro, { zins: 480, provision: 76, verwaltung: 327, tbe: 229, handel: 19, sonstige: 8, bewertung: 43, be: 213 });
+  assert.equal(L.workedSum(L.EURO_STEPS[0].terms(b)), "1.146 + 27 + 3 − 696 = 480");
+  // Folie 10, and the 1,11 % reached through the rounded Spannen
+  const slide = { bzs: 2.51, prov: 0.4, handel: 0.1, sonst: 0.04, ertrag: 3.05, personal: 1.07, sach: 0.64, bedarf: 1.71, gewinn: 1.34, bewertung: 0.23, netto: 1.12 };
+  for (const s of L.PCT_STEPS) assert.ok(L.checkPct(slide[s.id], s, b), `${s.id} ${slide[s.id]}`);
+  const netto = L.PCT_STEPS.find((s) => s.id === "netto");
+  assert.ok(L.checkPct(1.11, netto, b), "1,34 − 0,23 counts too");
+  assert.ok(!L.checkPct(1.1, netto, b) && !L.checkPct(1.13, netto, b));
+  assert.equal(L.workedChain(L.PCT_STEPS.find((s) => s.id === "ertrag").chain(b)), "2,51 + 0,40 + 0,10 + 0,04 = 3,05 %");
+  // what people type
+  assert.equal(L.parseNumber("1.146", "eur"), 1146);
+  assert.equal(L.parseNumber("1146,0", "eur"), 1146);
+  assert.equal(L.parseNumber("−5", "eur"), -5);
+  assert.equal(L.parseNumber("2,51 %", "pct"), 2.51);
+  assert.equal(L.parseNumber("2.51", "pct"), 2.51);
+  assert.equal(L.parseNumber("abc", "eur"), null);
+  assert.equal(L.parseNumber("", "pct"), null);
+  // generated exercises: deterministic, whole numbers, a plausible result, nothing to round in the depreciation
+  for (let seed = 1; seed <= 300; seed++) {
+    const bank = L.makeBank(seed);
+    assert.deepEqual(bank, L.makeBank(seed));
+    for (const v of Object.values(bank)) assert.ok(Number.isInteger(v) && v >= 0);
+    const be = L.betriebsergebnis(bank);
+    assert.ok(L.spanne(be, bank) >= 0.3 && L.spanne(be, bank) <= 1.6);
+    for (const s of L.PCT_STEPS) assert.ok(L.checkPct(L.round2(L.spanne(s.amount(bank), bank)), s, bank), `${seed} ${s.id}`);
+    const a = L.makeAsset(seed);
+    assert.ok(a.replacement > a.cost && a.cost % a.taxYears === 0 && a.replacement % a.usefulYears === 0, JSON.stringify(a));
+    assert.notEqual(L.kalkulatorischeAfa(a), L.bilanzielleAfa(a));
+  }
+  // cards: a known bucket each, four different options per question
+  const buckets = new Set(L.BUCKETS.map((x) => x.id));
+  for (const c of L.SORT_CARDS) assert.ok(buckets.has(c.bucket), c.text);
+  const ids = new Set();
+  for (const q of L.QUIZ) {
+    assert.equal(new Set(q.options).size, 4, q.id);
+    assert.ok(!ids.has(q.id), q.id);
+    ids.add(q.id);
+  }
+  // in the navigation, in both languages
+  const i18n = readFileSync(path.join(root, "src/lib/i18n.ts"), "utf8");
+  const deStart = i18n.indexOf("const de: Dict");
+  assert.ok(i18n.slice(0, deStart).includes('"nav.learn":'), "missing English nav.learn");
+  assert.ok(i18n.slice(deStart).includes('"nav.learn":'), "missing German nav.learn");
+  assert.match(readFileSync(path.join(root, "src/components/shell/nav.ts"), "utf8"), /href: "\/lernen"/);
+});
+
+test("learn: Kapitalerträge add up like the Spickzettel, FIFO takes the oldest pieces, new tasks stay sane", () => {
+  const K = sourceLoader({}, { Intl })("src/lib/learn/kapitalertraege.ts");
+  const values = (steps) => Object.fromEntries(steps.map((s) => [s.id, s.value]));
+  // the two examples on the Spickzettel
+  assert.deepEqual(values(K.interestSteps(K.SHEET_INTEREST)), { netto: 400, brutto: 554.17, steuern: 154.17, einnahmen: 1554.17, einkuenfte: 554.17 });
+  assert.deepEqual(values(K.saleSteps(K.SHEET_SALE)), {
+    kurswert: 9000, vspesen: 90, erloes: 8910, kaufwert: 6500, kspesen: 65, ak: 6565, gewinn: 2345, stpfl: 2000, steuern: 527.5, gutschrift: 8382.5,
+  });
+  assert.equal(K.saleSteps(K.SHEET_SALE).find((s) => s.id === "kaufwert").worked, "100 × 40,00 + 50 × 50,00 = 6.500,00 €");
+  // a FSA only partly at this bank: the Einkünfte are less than the taxed gross
+  assert.equal(values(K.interestSteps({ credit: 1000, exempt: 600, church: false, married: false })).einkuenfte, 143.29);
+  // FIFO
+  assert.deepEqual([...K.fifo([{ qty: 80, price: 30 }, { qty: 120, price: 35 }], 100)].map((l) => [l.qty, l.price]), [[80, 30], [20, 35]]);
+  assert.deepEqual([...K.fifo([{ qty: 120, price: 25 }, { qty: 80, price: 30 }], 100)].map((l) => [l.qty, l.price]), [[100, 25]]);
+  // a gain below the free FSA leaves nothing to tax
+  const small = values(K.saleSteps({ lots: [{ qty: 10, price: 100 }, { qty: 10, price: 100 }], sold: 10, price: 110, exemptLeft: 1000, church: true }));
+  assert.equal(small.stpfl, 0);
+  assert.equal(small.steuern, 0);
+  assert.equal(small.gutschrift, small.erloes);
+  // a cent or two is a rounding path, three are a mistake
+  assert.ok(K.checkMoney(554.16, 554.17) && K.checkMoney(554.19, 554.17));
+  assert.ok(!K.checkMoney(554.2, 554.17));
+  assert.equal(K.fmtRate(0.26375), "26,375 %");
+  assert.equal(K.fmtEur(8382.5), "8.382,50 €");
+  // generated tasks: deterministic and plausible
+  for (let seed = 1; seed <= 400; seed++) {
+    const i = K.makeInterest(seed);
+    assert.deepEqual(K.makeInterest(seed), i);
+    assert.ok(i.credit > i.exempt && i.exempt <= (i.married ? 2000 : 1000), `interest ${seed}`);
+    const iv = values(K.interestSteps(i));
+    assert.ok(iv.brutto > iv.netto && iv.einkuenfte >= 0 && iv.einnahmen >= iv.einkuenfte, `interest ${seed}`);
+    const t = K.makeSale(seed);
+    assert.deepEqual(K.makeSale(seed), t);
+    const owned = t.lots.reduce((n, l) => n + l.qty, 0);
+    assert.ok(t.sold >= 5 && t.sold <= owned && t.sold % 5 === 0, `sale ${seed}: ${t.sold} of ${owned}`);
+    const v = values(K.saleSteps(t));
+    assert.ok(v.gewinn > 0 && v.stpfl >= 0 && v.stpfl <= v.gewinn, `sale ${seed}`);
+    assert.ok(v.gutschrift <= v.erloes && v.ak > v.kaufwert, `sale ${seed}`);
+    for (const x of Object.values(v)) assert.equal(Math.round(x * 100) / 100, x, `sale ${seed}: whole cents`);
+  }
+});
+
+test("learn packs: every topic is well-formed, so progress can hang on its ids", () => {
+  const { PACKS } = sourceLoader({}, { Intl })("src/lib/learn/packs/index.ts");
+  const KEY = /^[a-z0-9-]{1,60}:[A-Za-z0-9_-]{1,80}$/; // the key cleanProgress keeps
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  const packIds = new Set();
+  assert.ok(PACKS.length >= 1);
+  for (const p of PACKS) {
+    assert.ok(/^[a-z0-9-]+$/.test(p.id) && !["heute"].includes(p.id), `pack id ${p.id}`);
+    assert.ok(!packIds.has(p.id), `duplicate pack ${p.id}`);
+    packIds.add(p.id);
+    assert.ok(p.title && p.subject && p.blurb, `${p.id}: title, subject, blurb`);
+    assert.match(p.added, day);
+    if (p.examDate !== undefined) assert.match(p.examDate, day);
+    assert.ok((p.summary ?? "").trim() || p.sheet, `${p.id}: a Spickzettel`);
+    assert.ok(p.cards.length >= 5, `${p.id}: at least five cards`);
+    const ids = new Set();
+    for (const c of p.cards) {
+      assert.ok(KEY.test(`${p.id}:${c.id}`) && !ids.has(c.id), `${p.id} card ${c.id}`);
+      ids.add(c.id);
+      assert.ok(c.front.trim() && c.back.trim(), `${p.id} card ${c.id} sides`);
+    }
+    const qids = new Set();
+    for (const q of p.quiz) {
+      assert.ok(KEY.test(`${p.id}:${q.id}`) && !qids.has(q.id), `${p.id} question ${q.id}`);
+      qids.add(q.id);
+      assert.equal(q.options.length, 4, `${p.id} ${q.id}`);
+      assert.equal(new Set(q.options.map((o) => o.trim().toLowerCase())).size, 4, `${p.id} ${q.id}: four different answers`);
+      assert.ok(q.prompt.trim() && q.options.every((o) => o.trim()), `${p.id} ${q.id}`);
+    }
+    if (p.sort) {
+      const buckets = new Set(p.sort.buckets.map((b) => b.id));
+      const sids = new Set();
+      for (const it of p.sort.items) {
+        assert.ok(buckets.has(it.bucket), `${p.id} sort ${it.text}`);
+        assert.ok(!sids.has(it.id), `${p.id} sort id ${it.id}`);
+        sids.add(it.id);
+      }
+    }
+    for (const m of p.modes ?? []) assert.ok(["rechnen", "abrechnung"].includes(m.id), `${p.id}: unknown mode ${m.id}`);
+  }
+});
+
+test("learn plan: cards come back on time, before an Arbeit, and progress survives junk", () => {
+  const S = sourceLoader()("src/lib/learn/srs.ts");
+  const P = sourceLoader()("src/lib/learn/progress.ts");
+  const t0 = "2026-12-01";
+  // a card known again and again: 1, 3, 8, then 20 days
+  let c = S.review(undefined, 2, t0);
+  assert.equal(c.interval, 1);
+  assert.equal(c.due, "2026-12-02");
+  assert.equal(S.stageOf(c), "lernen");
+  c = S.review(c, 2, "2026-12-02");
+  assert.equal(c.interval, 3);
+  assert.equal(S.stageOf(c), "gefestigt");
+  c = S.review(c, 2, "2026-12-05");
+  assert.equal(c.interval, 8);
+  c = S.review(c, 2, "2026-12-13");
+  assert.equal(c.interval, 20);
+  assert.equal(S.stageOf(c), "sitzt");
+  // forgotten: starts over, today, counted as a lapse, ease drops
+  const lost = S.review(c, 0, "2027-01-02");
+  assert.equal(lost.interval, 0);
+  assert.equal(lost.due, "2027-01-02");
+  assert.equal(lost.lapses, 1);
+  assert.ok(lost.ease < c.ease);
+  assert.equal(S.review(undefined, 0, t0).lapses, 0, "a new card is not a lapse");
+  // hard grows slower than known
+  assert.ok(S.review(c, 1, "2027-01-02").interval < S.review(c, 2, "2027-01-02").interval);
+  // an Arbeit in five days: back the day before, at the latest
+  assert.equal(S.review(c, 2, t0, "2026-12-06").due, "2026-12-05");
+  assert.equal(S.review(c, 2, t0, "2026-12-02").due, "2026-12-02", "never earlier than tomorrow");
+  assert.equal(S.review(c, 2, t0, "2026-11-20").interval, 50, "a past Arbeit changes nothing");
+  assert.equal(S.nextLabel(undefined, 0, t0), "gleich nochmal");
+  assert.equal(S.nextLabel(undefined, 2, t0), "morgen");
+  // a session: overdue first, then the new ones up to the limit
+  const pack = { id: "p", cards: [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }, { id: "e" }], quiz: [] };
+  const progress = { ...P.emptyProgress(), cards: { "p:a": { ...c, due: "2026-11-30" }, "p:b": { ...c, due: "2026-11-20" }, "p:c": { ...c, due: "2026-12-09" } } };
+  assert.deepEqual([...S.buildSession([pack], progress, t0, { fresh: 1 }).map((x) => x.card.id)], ["b", "a", "d"]);
+  const stats = S.packStats(pack, progress, t0);
+  assert.equal(stats.due, 2);
+  assert.equal(stats.stages.neu, 2);
+  // streak: today counts once done, until then yesterday's run holds
+  const days = { "2026-11-29": { answers: 3, correct: 2 }, "2026-11-30": { answers: 1, correct: 1 } };
+  assert.equal(S.streak(days, t0), 2);
+  assert.equal(S.streak({ ...days, [t0]: { answers: 5, correct: 5 } }, t0), 3);
+  assert.equal(S.streak(days, "2026-12-03"), 0);
+  // IHK scale
+  assert.equal(S.ihkGrade(23, 25).grade, 1);
+  assert.equal(S.ihkGrade(22, 24).grade, 2, "91.7 % is below 92");
+  assert.equal(S.ihkGrade(5, 10).grade, 4);
+  assert.equal(S.ihkGrade(2, 7).grade, 6);
+  assert.equal(S.ihkGrade(0, 0).grade, 6);
+  // progress from anywhere: junk out, the rest kept
+  const clean = P.cleanProgress({
+    cards: { "p:a": { interval: 3, ease: 9, due: "2026-12-04", reps: 2 }, "kaputt": { due: "2026-12-04" }, "p:b": { due: "morgen" } },
+    quiz: { "p:q1": { right: 2, wrong: -1, lastRight: "ja" } },
+    days: { "2026-12-01": { answers: 4, correct: 9 }, "nie": { answers: 1 } },
+    goal: 4,
+    exams: { p: "", q: "2026-12-10", "Böse": "2026-12-10", r: "bald" },
+    tests: [{ packId: "p", date: "2026-12-01", right: 9, total: 8, grade: 9 }, { packId: "p", date: "x", total: 3 }],
+  });
+  assert.deepEqual(Object.keys(clean.cards), ["p:a"]);
+  assert.equal(clean.cards["p:a"].ease, 2.8);
+  assert.deepEqual({ ...clean.quiz["p:q1"] }, { right: 2, wrong: 0, lastRight: false, last: "" });
+  assert.deepEqual({ ...clean.days["2026-12-01"] }, { answers: 4, correct: 4 });
+  assert.equal(clean.goal, 20);
+  assert.deepEqual({ ...clean.exams }, { p: "", q: "2026-12-10" });
+  assert.equal(clean.tests.length, 1);
+  assert.equal(clean.tests[0].right, 8);
+  assert.equal(clean.tests[0].grade, 6);
+  assert.deepEqual({ ...P.cleanProgress("kaputt") }, { ...P.emptyProgress() });
+});
+
+test("learn store: answers move the plan and count for the day, a reset forgets one topic, sync is cleaned", () => {
+  const { useEmber } = sourceLoader({}, { window: {} })("src/lib/store.ts");
+  const s = () => useEmber.getState();
+  assert.deepEqual(Object.keys(s().learn.cards), []);
+  s().reviewLearnCard("controlling", "tbe", 2);
+  s().reviewLearnCard("controlling", "be", 0);
+  s().answerLearnQuiz("controlling", "tbe", true);
+  s().noteLearnAnswer(false);
+  s().finishLearnTest("controlling", [{ id: "be", right: false }, { id: "gbk", right: true }], 4);
+  const L = s().learn;
+  assert.equal(L.cards["controlling:tbe"].interval, 1);
+  assert.equal(L.cards["controlling:be"].interval, 0);
+  assert.equal(L.quiz["controlling:tbe"].lastRight, true);
+  assert.equal(L.quiz["controlling:be"].wrong, 1);
+  const today = Object.keys(L.days)[0];
+  assert.deepEqual({ ...L.days[today] }, { answers: 6, correct: 3 });
+  assert.equal(L.tests[0].grade, 4);
+  s().setLearnGoal(1000);
+  assert.equal(s().learn.goal, 300);
+  s().setLearnExam("controlling", "2026-12-24");
+  assert.equal(s().learn.exams.controlling, "2026-12-24");
+  s().resetLearnPack("controlling");
+  assert.deepEqual(Object.keys(s().learn.cards), []);
+  assert.equal(s().learn.tests.length, 0);
+  assert.equal(s().learn.days[today].answers, 6, "the activity log stays");
+  s().applyCloudState({ learn: { cards: { "x:y": { due: "2026-12-02", interval: 1 } }, goal: "viel" } });
+  assert.deepEqual(Object.keys(s().learn.cards), ["x:y"]);
+  assert.equal(s().learn.goal, 20);
+  assert.match(readFileSync(path.join(root, "src/lib/cloud.ts"), "utf8"), /learn: s\.learn/);
+});
