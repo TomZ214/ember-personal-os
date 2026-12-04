@@ -3073,3 +3073,14 @@ test("eslint-config-next is pinned to the same version as next", () => {
   assert.equal(lock["node_modules/eslint-config-next"].version, pkg.dependencies.next);
   assert.equal(lock["node_modules/@next/eslint-plugin-next"].version, pkg.dependencies.next);
 });
+
+// Next 16.5 rewrites AGENTS.md from `next dev` unless both options are off.
+test("next.config keeps Next from rewriting AGENTS.md", () => {
+  const config = readFileSync(path.join(root, "next.config.ts"), "utf8");
+  assert.match(config, /^\s*agentRules:\s*false,/m);
+  assert.match(config, /experimental:\s*\{[^}]*agentUpgrade:\s*false/);
+  const agents = readFileSync(path.join(root, "AGENTS.md"), "utf8");
+  // Without markers Next neither rewrites nor deletes the hand-written hint.
+  assert.doesNotMatch(agents, /nextjs-agent-(rules|upgrade)/, "no Next-managed block");
+  assert.match(agents, /node_modules\/next\/dist\/docs\//, "the Next docs hint stays");
+});
