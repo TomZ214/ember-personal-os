@@ -15,8 +15,8 @@ import { DEFAULT_NOTIFICATIONS, type EventItem, type Settings, type Task } from 
  *
  * Matching is CATCH-UP, not a fixed window: a reminder fires on the first run
  * at or after its fire moment (up to a short grace past the due time), so a
- * skipped or delayed run can still deliver. `push_log` leases each device's
- * delivery during the send and records it as sent once the service accepts it.
+ * skipped or delayed run can still deliver. `push_log` reserves each device's
+ * delivery before the request so parallel runs share the same send decision.
  */
 
 export const maxDuration = 60;
@@ -103,6 +103,7 @@ export async function GET(req: NextRequest) {
     for (const item of pending) {
       const payload = { title: item.title, body: item.body, url: item.url, tag: item.tag };
       for (const d of devices) {
+        // Keep the existing ledger key for this occurrence and subscription.
         const key = "delivery-" + createHash("sha256").update(JSON.stringify([item.key, d.endpoint])).digest("hex");
         const claimId = randomUUID();
         const { data: claimed, error: claimErr } = await sb.rpc("claim_push_delivery", {
@@ -118,6 +119,9 @@ export async function GET(req: NextRequest) {
         if (!claimed) continue;
 
         const result = await sendPush(d, payload);
+        // A lost response may follow acceptance. Keep the durable claim in
+        // that case, even if it means missing a reminder when delivery is unclear.
+        if (result === "unknown") continue;
         if (result === "gone") {
           const { error } = await sb.from("push_subscriptions").delete().eq("user_id", userId).eq("endpoint", d.endpoint);
           if (error) writeFailures++;
@@ -125,6 +129,8 @@ export async function GET(req: NextRequest) {
 
         if (result === "sent") sent++;
         const ledger = sb.from("push_log");
+        // The claim already set sent_at. On success this only records the
+        // actual send time and clears the claim ID; a write failure is safe.
         const finish = result === "sent"
           ? ledger.update({ sent_at: new Date().toISOString(), claim_id: null, claim_until: null })
           : ledger.delete();
@@ -137,7 +143,8 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  // opportunistic housekeeping: drop ledger rows older than 3 days
+  // Keep claims for the full reminder window (up to one day plus grace).
+  // claim_until is only used here for rows left by the previous cron.
   const cutoff = new Date(Date.now() - 3 * 86_400_000).toISOString();
   await sb.from("push_log").delete().or(`sent_at.lt.${cutoff},claim_until.lt.${cutoff}`);
 

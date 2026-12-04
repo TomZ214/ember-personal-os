@@ -111,7 +111,14 @@ const INBOX_RECURRENCES = ["none", "daily", "weekly", "monthly"] as const;
 async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> {
   try {
     const pending = await readInboxTasks(uid);
-    if (!isCurrent() || pending.length === 0) return;
+    if (!isCurrent()) return;
+    const offered = new Set(pending.map((t) => t.id));
+    const receipts = Object.entries(useEmber.getState().importedInboxIds);
+    const stillOffered = receipts.filter(([id]) => offered.has(id));
+    if (stillOffered.length !== receipts.length) {
+      useEmber.setState({ importedInboxIds: Object.fromEntries(stillOffered) });
+    }
+    if (pending.length === 0) return;
     const { addTask, tasks, importedInboxIds } = useEmber.getState();
     const imported = new Set([...Object.keys(importedInboxIds), ...tasks.map((t) => t.sharedId)]);
     let added = 0;
@@ -138,7 +145,11 @@ async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> 
     const ids = pending.map((t) => t.id);
     if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) return;
     await acknowledgeInboxTasks(uid, ids, isCurrent);
-    if (added && isCurrent()) {
+    if (!isCurrent()) return;
+    useEmber.setState((s) => ({
+      importedInboxIds: Object.fromEntries(Object.entries(s.importedInboxIds).filter(([id]) => !offered.has(id))),
+    }));
+    if (added) {
       toast(added === 1 ? "1 neue Aufgabe von der Familie" : `${added} neue Aufgaben von der Familie`);
     }
   } catch {
@@ -232,6 +243,14 @@ function startEngine(sb: SupabaseClient): () => void {
     let choosing = false;
     const isCurrent = () => !disposed && active === session;
     const canSync = () => isCurrent() && ready && localStorage.getItem(SYNC_OWNER_KEY) === uid;
+    // Serialize snapshot pruning with acknowledgement for this account.
+    let inboxDrain = Promise.resolve();
+    const syncInbox = () => {
+      inboxDrain = inboxDrain.then(() => {
+        if (canSync()) return drainInbox(uid, canSync);
+      });
+      return inboxDrain;
+    };
     const setError = (error: unknown) => {
       if (isCurrent()) set({ error: error instanceof Error ? error.message : String(error) });
     };
@@ -298,7 +317,7 @@ function startEngine(sb: SupabaseClient): () => void {
           const remote = await pullCloud(uid);
           if (!canSync()) return;
           if (remote) receive(remote);
-          if (manual) await drainInbox(uid, canSync);
+          if (manual) await syncInbox();
           if (canSync() && (manual || dirty() || !remote)) await upload(remote);
         } catch (error) {
           setError(error);
@@ -361,6 +380,10 @@ function startEngine(sb: SupabaseClient): () => void {
             revision = 0;
             localStorage.removeItem(SYNC_DIRTY_KEY);
           }
+          // Inbox rows belong to their recipient. Retained tasks still deduplicate by sharedId.
+          if (owner !== null || remote || choice === false) {
+            useEmber.setState({ importedInboxIds: {} });
+          }
           localStorage.removeItem(LAST_SYNC_KEY);
           localStorage.setItem(SYNC_OWNER_KEY, uid);
           if (adoptedAt) {
@@ -385,7 +408,7 @@ function startEngine(sb: SupabaseClient): () => void {
         }
         if (canSync()) {
           if (dirty()) schedule();
-          await drainInbox(uid, canSync);
+          await syncInbox();
           if (canSync()) void refreshPushSubscription(uid).catch(() => {});
         }
       } catch (error) {
@@ -408,7 +431,7 @@ function startEngine(sb: SupabaseClient): () => void {
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "task_inbox", filter: `user_id=eq.${uid}` },
-        () => { if (canSync()) void drainInbox(uid, canSync); },
+        () => { if (canSync()) void syncInbox(); },
       )
       .on(
         "postgres_changes",

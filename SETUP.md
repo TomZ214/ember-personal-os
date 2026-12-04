@@ -190,8 +190,10 @@ With a key present, mail gets a **Summarize with AI** button and the reply
 composer offers three **Smart replies**, the dashboard can write a short daily
 briefing, and Nutrition can estimate a meal from a description. Without a key,
 those affordances simply don't appear. Calls run server-side; the key is never
-sent to the browser. With cloud sync set up (§4b), the AI routes only answer
-signed-in users.
+sent to the browser. On a hosted (production) build the AI routes also need
+cloud sync (§4b) plus `SUPABASE_SERVICE_ROLE_KEY`: they answer only signed-in
+users, at most 10 requests per minute each. Only `npm run dev` leaves them open
+without Supabase.
 
 ---
 
@@ -213,6 +215,11 @@ OAuth/bank tokens never leave the device at all).
    **Already set up and updating?** Run each file in
    [`supabase/upgrades/`](supabase/upgrades) you haven't run yet, oldest
    first, before deploying the new version. Each is safe to run twice.
+
+   **AI with Supabase sign-in.** Before deploying the global AI rate limit,
+   run [the AI rate limit upgrade](supabase/upgrades/2026-12-ai-rate-limits.sql)
+   on existing databases and set `SUPABASE_SERVICE_ROLE_KEY` in the server
+   environment (Netlify and `.env.local` for local development).
 3. **Project Settings → API** → copy two values into `.env.local`:
 
    ```
@@ -269,7 +276,10 @@ is due.
 > receive push. Add Ember to the home screen first, then open it from there.
 
 1. Run [`supabase/family.sql`](supabase/family.sql) if you haven't (it also
-   creates the `push_subscriptions` and `push_log` tables).
+   creates the `push_subscriptions` and `push_log` tables). Already set up?
+   Run [`supabase/upgrades/2026-12-push-dedupe.sql`](supabase/upgrades/2026-12-push-dedupe.sql)
+   once **before** deploying this version (safe to run twice, and the older
+   app version keeps working with it).
 2. Generate a key pair once:
 
    ```bash
@@ -299,9 +309,11 @@ is due.
 **How the schedule runs:** `netlify/functions/push-cron.mts` fires every 2
 minutes and calls `/api/cron/push`, which works out — in *your* timezone — what
 is worth a ping. Reminders use catch-up matching (they fire on the first run at
-or after the reminder moment, up to 15 min past due), so a skipped run never
-loses one. A send-once ledger (`push_log`) makes sure a retried run can never
-notify you twice. Locally there is no scheduler; you can trigger a run by hand:
+or after the reminder moment, up to 15 min past due), so a later run can catch
+up. The ledger (`push_log`) reserves each occurrence per subscription before
+sending. A confirmed rejection can be retried. If the delivery outcome is
+unclear after a timeout or crash, the reservation stays in place to prevent a
+duplicate. For a manual local run, use the following command.
 
 ```bash
 curl -H "authorization: Bearer $CRON_SECRET" http://localhost:3000/api/cron/push
@@ -337,7 +349,7 @@ keys as `.env.local`, but:
 | `ENABLEBANKING_APP_ID` | same as local |
 | `ENABLEBANKING_PRIVATE_KEY` | **new** — the key as one base64 line (there's no file on Netlify). Generate it locally:<br>`node -e "console.log(require('fs').readFileSync('enablebanking_private.pem','base64'))"` and paste the output. |
 | `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` | same as local (optional — cloud sync) |
-| `SUPABASE_SERVICE_ROLE_KEY` | same as local (optional — push reminders; server only, secret) |
+| `SUPABASE_SERVICE_ROLE_KEY` | same as local (needed for AI and push reminders; server only, secret) |
 | `NEXT_PUBLIC_VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | same as local (optional — push) |
 | `CRON_SECRET` | same as local (optional — push; protects the scheduled endpoint) |
 | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | same as local (optional — AI) |
