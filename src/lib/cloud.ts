@@ -201,20 +201,36 @@ export interface InboxTask {
 export async function readInboxTasks(userId: string): Promise<InboxTask[]> {
   const sb = await supabase();
   if (!sb) throw new Error("cloud not configured");
-  const { data, error } = await sb
-    .from("task_inbox")
-    .select("id, title, notes, sender, priority, due, time, recurrence, repeat")
-    .eq("user_id", userId);
-  if (error) throw new Error(error.message);
-  return (data as InboxTask[]) ?? [];
+  const pageSize = 1000;
+  const pending: InboxTask[] = [];
+  let lastId: string | undefined;
+  for (;;) {
+    const query = sb
+      .from("task_inbox")
+      .select("id, title, notes, sender, priority, due, time, recurrence, repeat")
+      .eq("user_id", userId)
+      .order("id");
+    // Other devices can delete earlier rows while we page through the inbox.
+    if (lastId) query.gt("id", lastId);
+    const { data, error } = await query.range(0, pageSize - 1);
+    if (error) throw new Error(error.message);
+    const page = (data as InboxTask[]) ?? [];
+    if (page.length === 0) return pending;
+    pending.push(...page);
+    lastId = page[page.length - 1].id;
+  }
 }
 
 export async function acknowledgeInboxTasks(userId: string, ids: string[], isCurrent: () => boolean): Promise<void> {
   const sb = await supabase();
   if (!sb) throw new Error("cloud not configured");
-  if (!isCurrent()) return;
-  const { error } = await sb.from("task_inbox").delete().eq("user_id", userId).in("id", ids);
-  if (error) throw new Error(error.message);
+  const batchSize = 100; // UUIDs are sent in the URL.
+  for (let offset = 0; offset < ids.length; offset += batchSize) {
+    if (!isCurrent()) return;
+    const batch = ids.slice(offset, offset + batchSize);
+    const { error } = await sb.from("task_inbox").delete().eq("user_id", userId).in("id", batch);
+    if (error) throw new Error(error.message);
+  }
 }
 
 /**
