@@ -62,9 +62,9 @@ Der Besitzer will es so: **Codex** baut das Backend, **Claude** kümmert sich um
 - **Auftrag an einen Agenten:** Er braucht alles, was er wissen muss, also Dateien, Ziel und wie geprüft wird. Sein Ergebnis prüft die Hauptsitzung, bevor es committet wird.
 
 **Codex** (Backend), über `codex:codex-rescue` bzw. `codex-companion.mjs task`:
-- **Kleine, klare Backend-Aufgaben:** `--model gpt-5.4-mini`, für ganz Einfaches `--model spark`. Nur wenn das Ergebnis damit genauso gut wird.
-- **Normale Aufgaben:** Codex-Standardmodell, also kein `--model`.
+- **Modell: immer `gpt-6.3-astra`**, also jeder Auftrag und jedes Review mit `--model gpt-6.3-astra`. Kein anderes Codex-Modell, auch nicht für kleine Aufgaben. So will es der Besitzer.
+- **Normale Aufgaben:** ohne `--effort`.
 - **Nur für schwierige Aufgaben** wie Sync-Konflikte, Verschlüsselung oder Datenmigrationen: zusätzlich `--effort high`, im Ausnahmefall `xhigh`.
 - **Reviews:** `/codex:review` nur bei größeren Backend-Änderungen, nicht bei jeder Kleinigkeit.
 
-Diese Regel ist die ausdrückliche Erlaubnis des Besitzers, Agenten und Codex-Modelle so zu wählen. Dafür muss nicht jedes Mal nachgefragt werden.
+Diese Regel ist die ausdrückliche Erlaubnis des Besitzers, Agenten so zu wählen und Codex mit `gpt-6.3-astra` laufen zu lassen. Dafür muss nicht jedes Mal nachgefragt werden.
