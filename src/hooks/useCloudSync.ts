@@ -9,6 +9,7 @@ import {
   reconcileSharedTasks, supabase, SYNC_DIRTY_KEY, SYNC_OWNER_KEY, type CloudRow,
 } from "@/lib/cloud";
 import { useEmber, type CloudData } from "@/lib/store";
+import { sanitizeRepeatRule } from "@/lib/recurrence";
 import { mergeCloudData } from "@/lib/cloudMerge";
 import { subscribeToVaultWrites } from "@/lib/crypto";
 import { refreshPushSubscription } from "@/lib/push";
@@ -141,8 +142,8 @@ async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> 
           priority,
           due: t.due ?? undefined,
           time: t.time ?? undefined,
-          repeat: t.repeat ?? undefined,
-          recurrence: t.repeat ? "none" : recurrence,
+          repeat: sanitizeRepeatRule(t.repeat),
+          recurrence: t.repeat != null ? "none" : recurrence,
           sharedId: t.id,
         });
       }
