@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { SPRING, card, row } from "@/lib/motion";
 import { useTickHold } from "@/hooks/useTickHold";
@@ -20,6 +21,7 @@ import {
   type TaskStatus,
 } from "@/lib/types";
 import { RepeatPicker } from "@/components/tasks/RepeatPicker";
+import { useBoardDrag } from "@/components/tasks/useBoardDrag";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { Input, Label, Select, Textarea } from "@/components/ui/inputs";
@@ -97,7 +99,11 @@ export default function TasksPage() {
           ))}
         </div>
         {view === "board" && (
-          <span className="hidden text-xs text-faint sm:block">{t("tasks.dragHint")}</span>
+          <>
+            <span className="hidden text-xs text-faint pointer-fine:sm:block">{t("tasks.dragHint")}</span>
+            {/* touch: the board swipes sideways, so a card lifts only after a rest */}
+            <span className="hidden text-xs text-faint pointer-coarse:block">{t("tasks.dragHintTouch")}</span>
+          </>
         )}
       </div>
 
@@ -117,42 +123,46 @@ export default function TasksPage() {
 function Board({ onEdit }: { onEdit: (t: Task) => void }) {
   const tasks = useEmber((s) => s.tasks);
   const moveTask = useEmber((s) => s.moveTask);
-  const [dragId, setDragId] = useState<string | null>(null);
-  const [over, setOver] = useState<{ status: TaskStatus; beforeId?: string } | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
   const t = useT();
-
-  const drop = (e?: React.DragEvent) => {
-    if (dragId && over) {
-      const moved = tasks.find((x) => x.id === dragId);
-      moveTask(dragId, over.status, over.beforeId);
-      // dropping into Done counts as completing it
-      if (moved && over.status === "done" && moved.status !== "done") {
-        celebrate(moved.title, e ? { x: e.clientX, y: e.clientY } : undefined);
-      }
-    }
-    setDragId(null);
-    setOver(null);
-  };
+  const { carried, target: over, clickBlocked } = useBoardDrag(scroller, (id, target, at) => {
+    const all = useEmber.getState().tasks;
+    const moved = all.find((x) => x.id === id);
+    const status = target.column as TaskStatus;
+    if (!moved) return;
+    // set down where it was lifted: nothing changed, nothing to save or sync
+    const column = all.filter((x) => x.status === status).sort((a, b) => a.order - b.order);
+    const next = column[column.findIndex((x) => x.id === id) + 1];
+    if (moved.status === status && next?.id === target.beforeId) return;
+    moveTask(id, status, target.beforeId);
+    // dropping into Done counts as completing it
+    if (status === "done" && moved.status !== "done") celebrate(moved.title, at);
+  });
+  const dragId = carried?.id ?? null;
+  const carriedTask = carried ? tasks.find((x) => x.id === carried.id) : undefined;
 
   return (
-    <div className="-mx-4 flex snap-x snap-mandatory gap-3 overflow-x-auto px-4 pb-4 sm:mx-0 sm:grid sm:grid-cols-2 sm:overflow-visible sm:px-0 xl:grid-cols-4">
+    <div
+      ref={scroller}
+      // While a card is carried the board must scroll freely under it; the
+      // snap returns on drop and settles on the nearest column.
+      className={`-mx-4 flex gap-3 overflow-x-auto px-4 pb-4 sm:mx-0 sm:grid sm:grid-cols-2 sm:overflow-visible sm:px-0 xl:grid-cols-4 ${
+        dragId ? "snap-none" : "snap-x snap-mandatory"
+      }`}
+    >
       {COLUMNS.map((col) => {
         const items = tasks
           .filter((x) => x.status === col.status)
           .sort((a, b) => a.order - b.order);
-        const isOver = over?.status === col.status;
+        const isOver = !!dragId && over?.column === col.status;
         const colLabel = t(`tasks.col.${col.status}`);
         return (
           <section
             key={col.status}
             aria-label={colLabel}
-            onDragOver={(e) => {
-              e.preventDefault();
-              if (!over || over.status !== col.status) setOver({ status: col.status });
-            }}
-            onDrop={drop}
+            data-board-col={col.status}
             className={`flex w-[78vw] max-w-xs shrink-0 snap-center flex-col rounded-2xl border p-2 transition-colors duration-150 sm:w-auto sm:max-w-none ${
-              isOver && dragId ? "border-accent/40 bg-white/[0.04]" : "border-white/[0.06] bg-white/[0.02]"
+              isOver ? "border-accent/40 bg-white/[0.04]" : "border-white/[0.06] bg-white/[0.02]"
             }`}
           >
             <header className="flex items-baseline justify-between px-2 pb-2 pt-1.5">
@@ -163,7 +173,7 @@ function Board({ onEdit }: { onEdit: (t: Task) => void }) {
             </header>
             <div className="flex min-h-24 flex-1 flex-col gap-2">
               <AnimatePresence initial={false}>
-                {items.map((task) => (
+                {items.map((task, i) => (
                   <motion.div
                     key={task.id}
                     // A card joins by growing into place, never by fading in:
@@ -175,30 +185,22 @@ function Board({ onEdit }: { onEdit: (t: Task) => void }) {
                     animate={{ ...card.animate, opacity: dragId === task.id ? 0.35 : 1 }}
                     exit={card.exit}
                     transition={{ layout: SPRING.smooth }}
+                    className="relative"
                   >
-                    {over?.status === col.status && over.beforeId === task.id && dragId && (
-                      <div className="mb-2 h-0.5 rounded-full bg-accent shadow-[0_0_8px_var(--accent)]" />
-                    )}
-                    <TaskCard
-                      task={task}
-                      onClick={() => onEdit(task)}
-                      onDragStart={() => setDragId(task.id)}
-                      onDragEnd={() => {
-                        setDragId(null);
-                        setOver(null);
-                      }}
-                      onDragOverCard={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setOver({ status: col.status, beforeId: task.id });
-                      }}
-                      onDrop={drop}
-                    />
+                    {/* The landing line sits in the gap between two cards and
+                        takes no room, so the cards hold still under the finger. */}
+                    {isOver && over?.beforeId === task.id && <DropLine edge="top" />}
+                    {isOver && !over?.beforeId && i === items.length - 1 && <DropLine edge="bottom" />}
+                    <TaskCard task={task} onClick={() => !clickBlocked() && onEdit(task)} />
                   </motion.div>
                 ))}
               </AnimatePresence>
               {items.length === 0 && (
-                <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-white/[0.08] py-6 text-xs text-faint">
+                <div
+                  className={`flex flex-1 items-center justify-center rounded-xl border border-dashed py-6 text-xs transition-colors duration-150 ${
+                    isOver ? "border-accent/50 text-accent" : "border-white/[0.08] text-faint"
+                  }`}
+                >
                   {dragId ? t("tasks.dropHere") : t("tasks.empty")}
                 </div>
               )}
@@ -206,20 +208,59 @@ function Board({ onEdit }: { onEdit: (t: Task) => void }) {
           </section>
         );
       })}
+      {carried && carriedTask && createPortal(
+        // The card in hand: a copy that follows the pointer above everything,
+        // lifted a little. The original stays dimmed in its place meanwhile.
+        <motion.div
+          aria-hidden
+          className="pointer-events-none fixed left-0 top-0 z-(--z-toast)"
+          style={{ x: carried.x, y: carried.y, width: carried.width }}
+        >
+          <motion.div
+            initial={{ scale: 1, rotate: 0 }}
+            animate={{ scale: 1.04, rotate: -1.5 }}
+            transition={SPRING.snappy}
+            className="rounded-(--radius-card) bg-bg-deep shadow-[0_22px_48px_-14px_rgba(0,0,0,0.75)]"
+          >
+            <div className="panel p-3.5">
+              <TaskCardContent task={carriedTask} />
+            </div>
+          </motion.div>
+        </motion.div>,
+        document.body,
+      )}
     </div>
   );
 }
 
-function TaskCard({
-  task, onClick, onDragStart, onDragEnd, onDragOverCard, onDrop,
-}: {
-  task: Task;
-  onClick: () => void;
-  onDragStart: () => void;
-  onDragEnd: () => void;
-  onDragOverCard: (e: React.DragEvent) => void;
-  onDrop: () => void;
-}) {
+function DropLine({ edge }: { edge: "top" | "bottom" }) {
+  return (
+    <div
+      aria-hidden
+      className={`pointer-events-none absolute inset-x-1 z-10 h-0.5 rounded-full bg-accent shadow-[0_0_8px_var(--accent)] ${
+        edge === "top" ? "-top-[5px]" : "-bottom-[5px]"
+      }`}
+    />
+  );
+}
+
+function TaskCard({ task, onClick }: { task: Task; onClick: () => void }) {
+  return (
+    <div
+      data-board-card={task.id}
+      onClick={onClick}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => e.key === "Enter" && onClick()}
+      // No text selection or iOS callout: a resting finger lifts the card.
+      className="panel panel-hover group cursor-grab select-none p-3.5 [-webkit-touch-callout:none] [-webkit-user-select:none] active:cursor-grabbing"
+    >
+      <TaskCardContent task={task} />
+    </div>
+  );
+}
+
+function TaskCardContent({ task }: { task: Task }) {
   const overdue = task.due && task.due < todayKey() && task.status !== "done";
   const doneSubs = task.subtasks.filter((s) => s.done).length;
   const rule = ruleForTask(task);
@@ -227,21 +268,7 @@ function TaskCard({
   const t = useT();
   const lang = useLang();
   return (
-    <div
-      draggable
-      onDragStart={(e) => {
-        e.dataTransfer.effectAllowed = "move";
-        onDragStart();
-      }}
-      onDragEnd={onDragEnd}
-      onDragOver={onDragOverCard}
-      onDrop={onDrop}
-      onClick={onClick}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => e.key === "Enter" && onClick()}
-      className="panel panel-hover group cursor-grab p-3.5 active:cursor-grabbing"
-    >
+    <>
       <div className="flex items-start gap-2">
         <p className={`flex-1 text-sm font-medium leading-snug ${task.status === "done" ? "text-muted line-through decoration-white/25" : ""}`}>
           {task.title}
@@ -276,7 +303,7 @@ function TaskCard({
           ))}
         </div>
       )}
-    </div>
+    </>
   );
 }
 
