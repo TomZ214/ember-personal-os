@@ -3447,6 +3447,53 @@ test("family inbox reports the confirmed batch when a later receipt is missing",
   assert.deepEqual(toasts, ["200 neue Aufgaben von der Familie"]);
 });
 
+// Audit 9: concurrent Finanzguru imports must converge across devices.
+test("cloud merge counts each Finanzguru occurrence once across independent stores", () => {
+  const { parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const table = [
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["02.11.2026", "-9,99", "Premium"],
+  ];
+  function device(importBatch) {
+    const { useEmber } = sourceLoader({}, { window: {} })("src/lib/store.ts");
+    const { rows } = parseImport(table);
+    assert.equal(useEmber.getState().importTxns(rows.map((row) => ({ ...row, importBatch }))), 3);
+    return { txns: useEmber.getState().txns };
+  }
+  const a = device("batch-a");
+  const b = device("batch-b");
+  for (const base of [undefined, { txns: [] }]) {
+    const merged = mergeCloudData(a, b, base);
+    assert.equal(merged.txns.length, 3);
+    assert.equal(merged.txns.filter((row) => row.amount === 3.2).length, 2);
+    assert.deepEqual(merged, mergeCloudData(b, a, base));
+    assert.deepEqual(merged, mergeCloudData(merged, merged, base));
+    assert.deepEqual(merged, mergeCloudData(merged, b, base));
+    for (const [i, row] of merged.txns.entries()) {
+      assert.equal(row.importKey, a.txns[i].importKey);
+      assert.equal(row.id, [a.txns[i].id, b.txns[i].id].sort()[0]);
+    }
+  }
+});
+
+test("cloud merge keeps newer import data, manual IDs and baseline deletions", () => {
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const manual = { id: "fg:a:1", amount: 5 };
+  const old = { id: "a", importKey: "fg:a:1", note: "old", updatedAt: 1 };
+  const fresh = { ...old, id: "b", note: "new", updatedAt: 2 };
+  const a = { txns: [old, manual] };
+  const b = { txns: [fresh, manual] };
+  for (const merged of [mergeCloudData(a, b), mergeCloudData(b, a)]) {
+    assert.deepEqual(structuredClone(merged.txns), [{ ...fresh, id: "a" }, manual]);
+  }
+  const deleted = { txns: [manual] };
+  const extended = { txns: [...a.txns, { ...manual, id: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(deleted, extended, a).txns), extended.txns.slice(1));
+});
+
 // Audit 4: malformed family repeat rules must never hang or spawn another task.
 test("invalid rules stay one-off through inbox import, completion and direct scheduling", async (t) => {
   const monthly = (fields) => ({ freq: "monthly", interval: 1, monthly: fields });
