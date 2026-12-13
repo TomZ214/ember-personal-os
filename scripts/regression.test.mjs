@@ -3454,6 +3454,7 @@ function idbFixture(event, startTransaction = () => {}) {
     open(name) {
       const db = {
         name,
+        closed: false,
         close() { this.closed = true; },
         transaction() {
           startTransaction(db);
@@ -3717,6 +3718,7 @@ test("IndexedDB reopens a stale cached connection once for blobs and ciphertext"
     stale.transaction = () => { throw new DOMException("Closed", "InvalidStateError"); };
     await access(fixture);
     assert.equal(fixture.connections.length, 2);
+    assert.equal(stale.closed, true);
     assert.equal(fixture.connections[1].name, stale.name);
   }
 });
@@ -3754,5 +3756,28 @@ test("IndexedDB never retries a throwing transaction callback", async () => {
     throw failure;
   }), (error) => error === failure);
   assert.equal(calls, 1);
+  assert.equal(connections.length, 1);
+});
+
+// A missing store leaves the shared IndexedDB connection usable.
+test("IndexedDB propagates NotFoundError without closing or retrying", async () => {
+  const failure = new DOMException("Unknown store", "NotFoundError");
+  const attempts = [];
+  const { files, connections } = idbFixture("oncomplete", (db) => {
+    attempts.push(db);
+    if (attempts.length === 2) throw failure;
+  });
+  const transaction = files.createDatabase("test", () => {});
+  const read = (store) => transaction(store, "readonly", () => {});
+  await read("store");
+  const [original] = connections;
+
+  await assert.rejects(read("missing"), (error) => error === failure);
+  assert.equal(original.closed, false);
+  assert.equal(connections.length, 1);
+  assert.equal(attempts.length, 2);
+
+  await read("store");
+  assert.equal(attempts[2], original);
   assert.equal(connections.length, 1);
 });

@@ -44,6 +44,7 @@ export function createDatabase(name: string, upgrade: (db: IDBDatabase) => void)
         tx = db.transaction(stores, mode);
         break;
       } catch (error) {
+        if ((error as { name?: unknown } | null)?.name !== "InvalidStateError") throw error;
         clear(pending);
         db.close();
         if (attempt > 0) throw error;
