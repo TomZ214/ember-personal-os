@@ -2062,6 +2062,20 @@ test("M8: only undefined event reminders default to 30 minutes", () => {
   assert.deepEqual(keys(600), [`evtrem-legacy-${date}`, `evtrem-at-start-${date}`]);
 });
 
+function subscriptionPage(devices) {
+  let after;
+  return {
+    gt(column, value) {
+      assert.equal(column, "endpoint");
+      after = value;
+      return this;
+    },
+    limit(size) {
+      return { data: devices.filter((d) => after === undefined || d.endpoint > after).slice(0, size) };
+    },
+  };
+}
+
 test("M9: the cron retries a failed device, keeps successes and removes expired subscriptions", async () => {
   let devices = ["ok"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" }));
   const sent = [];
@@ -2083,7 +2097,7 @@ test("M9: the cron retries a failed device, keeps successes and removes expired 
       let finish, key;
       return {
         select: () => table === "push_subscriptions" ? {
-          order: () => ({ range: (from, to) => ({ data: devices.slice(from, to + 1) }) }),
+          order: () => subscriptionPage(devices),
         } : {
           in: () => ({ overrideTypes: () => ({ data: [{ user_id: "u" }] }) }),
         },
@@ -2639,10 +2653,10 @@ test("push dedupe: the schema and upgrade reserve the ledger row without an expi
   assert.match(upgrade, /on conflict \(user_id, key\) do nothing;/);
 });
 
-function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], stateError } = {}) {
+function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], claimError, stateError, beforePage } = {}) {
   const warnings = [];
   const errors = [];
-  const ranges = [];
+  const pages = [];
   const batches = [];
   const states = new Map();
   let now = Date.parse("2026-12-04T09:00:00Z");
@@ -2655,12 +2669,14 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"],
   const devices = endpoints.map((id) => ({
     user_id: "u", endpoint: `https://fcm.googleapis.com/${id}`, tz: "UTC", p256dh: "key", auth: "secret",
   }));
+  const subscriptions = [...devices];
   const hasUser = (id) => devices.some((device) => device.user_id === id);
   const sb = {
     async rpc(name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) {
       assert.equal(name, "claim_push_delivery");
       assert.ok(hasUser(p_user_id));
       claims.push(p_delivery_key);
+      if (claimError) return { error: claimError };
       if (ledger.has(p_notification_key) || ledger.has(p_delivery_key)) return { data: false };
       ledger.set(p_delivery_key, { sent_at: new Date(now).toISOString(), claim_id: p_claim_id });
       return { data: true };
@@ -2668,14 +2684,26 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"],
     from(table) {
       if (table === "push_subscriptions") return {
         select: () => ({
-          data: devices.slice(0, 1000),
           order(column) {
             assert.equal(column, "endpoint");
-            const sorted = [...devices].sort((a, b) => a.endpoint.localeCompare(b.endpoint));
-            return { range(from, to) {
-              ranges.push([from, to]);
-              return { data: sorted.slice(from, to + 1) };
-            } };
+            let after;
+            return {
+              gt(field, value) {
+                assert.equal(field, "endpoint");
+                after = value;
+                return this;
+              },
+              limit(size) {
+                assert.equal(size, 1000);
+                beforePage?.(pages.length, subscriptions);
+                pages.push(after);
+                const data = subscriptions
+                  .filter((d) => after === undefined || d.endpoint.localeCompare(after) > 0)
+                  .sort((a, b) => a.endpoint.localeCompare(b.endpoint))
+                  .slice(0, size);
+                return { data };
+              },
+            };
           },
         }),
       };
@@ -2747,7 +2775,7 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"],
     } },
   })("src/app/api/cron/push/route.ts");
   return {
-    deliveries, ledger, claims, task, devices, states, warnings, errors, ranges, batches,
+    deliveries, ledger, claims, task, devices, states, warnings, errors, pages, batches,
     advance: (minutes) => { now += minutes * 60_000; },
     run: async () => {
       const response = await GET(new Request("https://ember.example/api/cron/push", {
@@ -3536,11 +3564,11 @@ test("cloud merge counts each Finanzguru occurrence once across independent stor
 test("cloud merge keeps newer import data, manual IDs and baseline deletions", () => {
   const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
   const manual = { id: "fg:a:1", amount: 5 };
-  const old = { id: "a", importKey: "fg:a:1", note: "old", updatedAt: 1 };
-  const fresh = { ...old, id: "b", note: "new", updatedAt: 2 };
+  const old = { id: "a", importKey: "fg:a:1", note: "old" };
+  const fresh = { ...old, id: "b", note: "new" };
   const a = { txns: [old, manual] };
   const b = { txns: [fresh, manual] };
-  for (const merged of [mergeCloudData(a, b), mergeCloudData(b, a)]) {
+  for (const merged of [mergeCloudData(a, b, a), mergeCloudData(b, a, a)]) {
     assert.deepEqual(structuredClone(merged.txns), [{ ...fresh, id: "a" }, manual]);
   }
   const deleted = { txns: [manual] };
@@ -3693,17 +3721,42 @@ test("push cron: reads past 1000 subscriptions and batches state queries", async
   const cron = pushCronFixture({ endpoints: Array.from({ length: 1001 }, (_, i) => String(i)) });
   cron.devices.forEach((device, i) => { device.user_id = `user-${i}`; });
   assert.deepEqual(await cron.run(), { status: 200, users: 1001, sent: 1001, failed: 0 });
-  assert.deepEqual(cron.ranges, [[0, 999], [1000, 1999], [2000, 2999]]);
+  assert.deepEqual(cron.pages, [undefined, cron.devices.map((d) => d.endpoint).sort()[999]]);
   assert.deepEqual(cron.batches, [...Array(10).fill(100), 1]);
   assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint).sort());
 });
 
+test("push cron: deleting an earlier subscription between pages skips no device", async () => {
+  const cron = pushCronFixture({
+    endpoints: Array.from({ length: 2001 }, (_, i) => String(i).padStart(4, "0")),
+    beforePage(index, subscriptions) {
+      if (index === 1) subscriptions.shift();
+    },
+  });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1, sent: 2001, failed: 0 });
+  assert.deepEqual(cron.pages, [undefined, cron.devices[999].endpoint, cron.devices[1999].endpoint]);
+  assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint));
+});
+
+test("push cron: logs only the failure count and truncated IDs once across batches", async () => {
+  const cron = pushCronFixture({ endpoints: Array.from({ length: 101 }, (_, i) => String(i).padStart(3, "0")) });
+  cron.devices.forEach((device, i) => { device.user_id = String(i).padStart(8, "0") + "-private"; });
+  for (const i of [0, 100]) {
+    cron.states.set(cron.devices[i].user_id, { tasks: [{ title: "private content" }, null] });
+  }
+  assert.deepEqual(await cron.run(), { status: 200, users: 101, sent: 99, failed: 2 });
+  assert.deepEqual(cron.errors, [["[push] user processing failed", 2, "00000000, 00000100"]]);
+});
+
 test("push cron: a device without a stored zone still uses Europe/Berlin", async () => {
   const cron = pushCronFixture();
+  cron.advance(14 * 60 + 30); // Dec 4, 23:30 UTC = Dec 5, 00:30 in Berlin
+  Object.assign(cron.task, { due: "2026-12-05", time: "00:30" });
   cron.devices[0].tz = "";
   const result = await cron.run();
   assert.equal(result.status, 200);
   assert.equal(result.failed, 0);
+  assert.deepEqual(cron.deliveries, [cron.devices[0].endpoint]);
   assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
 });
 
@@ -3780,4 +3833,132 @@ test("IndexedDB propagates NotFoundError without closing or retrying", async () 
   await read("store");
   assert.equal(attempts[2], original);
   assert.equal(connections.length, 1);
+});
+
+// Legacy imports can already be duplicated on both sides of a completed sync.
+test("identical Finanzguru snapshots are repaired on load and uploaded once at the same sync timestamp", async (t) => {
+  const localStorage = storage();
+  const winner = { id: "a", importKey: "fg:coffee:1", importBatch: "first", amount: 3.2 };
+  const txns = [{ ...winner, id: "z", importBatch: "second" }, winner, { ...winner, id: "m" }];
+  localStorage.setItem("ember-os", JSON.stringify({ version: 3, state: { txns } }));
+  const f = syncFixture({ family: false, localStorage });
+  const row = remoteRow({ ...f.cloud.collectCloudData(), txns });
+  f.setRemote("user", row);
+  localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "user");
+  localStorage.setItem(f.cloud.LAST_SYNC_KEY, row.updated_at);
+  assert.deepEqual(structuredClone(f.state.txns), [winner], "offline hydration");
+  assert.deepEqual(JSON.parse(localStorage.getItem("ember-os")).state.txns, [winner]);
+
+  const stop = f.setup();
+  await f.run(0);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  await f.run(2500);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].previous, row.updated_at);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  stop();
+
+  // Force a fresh pull of the actual uploaded row, without a timestamp shortcut.
+  localStorage.removeItem(f.cloud.LAST_SYNC_KEY);
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  assert.equal(f.uploads.length, 1);
+});
+
+test("clean devices repair duplicate imports on account adoption and realtime pulls", async (t) => {
+  const f = syncFixture({ family: false });
+  const winner = { id: "a", importKey: "fg:coffee:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [winner, { ...winner, id: "z" }] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+
+  f.emitRemote("user", remoteRow(data, "2026-11-02T12:02:00Z"));
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  await f.run(2500);
+  assert.equal(f.uploads.length, 2);
+  assert.deepEqual(structuredClone(f.uploads[1].data.txns), [winner]);
+});
+
+test("import cleanup preserves genuine repeated rows and manual transactions and is idempotent", () => {
+  const load = sourceLoader();
+  const { parseImport } = load("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData, cleanCloudImports } = load("src/lib/cloudMerge.ts");
+  const { rows } = parseImport([
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+  ]);
+  const first = { ...rows[0], id: "a" };
+  const second = { ...rows[1], id: "b" };
+  assert.notEqual(first.importKey, second.importKey);
+  const manual = { id: first.importKey, amount: 3.2, note: "Café" };
+  const expected = [first, manual, second, { ...manual, id: "manual-2" }];
+  const data = { txns: [...expected, { ...first, id: "z", note: "duplicate" }] };
+  const merged = mergeCloudData(data, structuredClone(data), data);
+  assert.deepEqual(structuredClone(merged.txns), expected);
+  assert.equal(cleanCloudImports(merged), merged);
+  assert.equal(data.txns.length, 5);
+  const other = { txns: [{ ...first, id: "m", note: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(data, other).txns), expected);
+});
+
+// Imported transaction repairs preserve annotations and stay silent in realtime.
+test("import duplicates fill empty category and note locally and across devices", () => {
+  const load = sourceLoader();
+  const { dedupeImportedTxns } = load("src/lib/finance/dedupe.ts");
+  const { mergeCloudData } = load("src/lib/cloudMerge.ts");
+  const a = { id: "a", importKey: "fg:c:1", kind: "expense", amount: 3, date: "2026-11-01", category: "", note: " " };
+  const b = { ...a, id: "b", amount: 4, category: "Dining", note: "Coffee" };
+  const expected = [{ ...a, category: b.category, note: b.note }];
+  for (const [first, second] of [[a, b], [b, a]]) {
+    const rows = dedupeImportedTxns([first, second]);
+    assert.deepEqual(structuredClone(rows), expected);
+    assert.equal(dedupeImportedTxns(rows), rows);
+    const merged = mergeCloudData({ txns: [first] }, { txns: [second] });
+    assert.deepEqual(structuredClone(merged.txns), expected);
+    const third = { ...b, id: "z", note: "Other" };
+    assert.deepEqual(structuredClone(dedupeImportedTxns([third, first, second])), expected);
+  }
+});
+
+test("realtime import repair uploads silently but announces real changes", async (t) => {
+  const toasts = [];
+  const f = syncFixture({ family: false, toast: (message) => toasts.push(message) });
+  const txn = { id: "a", importKey: "fg:c:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [txn] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  const duplicate = { ...data, txns: [txn, { ...txn, id: "z" }] };
+  f.emitRemote("user", remoteRow(duplicate, "2026-11-02T12:02:00Z"));
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [txn]);
+  assert.deepEqual(toasts, []);
+  f.emitRemote("user", remoteRow({ ...duplicate, tasks: [{ id: "new", title: "New" }] }, "2026-11-02T12:03:00Z"));
+  assert.deepEqual(toasts, ["Synced from another device"]);
+});
+
+// Push cron failure reporting on early exit
+test("push cron: logs prior user failures once when the ledger becomes unavailable", async () => {
+  const cron = pushCronFixture({ endpoints: ["first", "second"], claimError: { code: "offline" } });
+  cron.devices[0].user_id = "12345678-private";
+  cron.states.set(cron.devices[0].user_id, { tasks: [null] });
+
+  assert.deepEqual(await cron.run(), { status: 500, error: "push ledger unavailable", sent: 0, failed: 1 });
+  assert.deepEqual(cron.errors, [
+    ["[push] claim failed", "offline"],
+    ["[push] user processing failed", 1, "12345678"],
+  ]);
+});
+
+// M9 subscription pagination
+test("M9: the subscription mock excludes the cursor before applying the limit", () => {
+  const devices = ["a", "b", "c", "d"].map((endpoint) => ({ endpoint }));
+  assert.deepEqual(subscriptionPage(devices).gt("endpoint", "b").limit(1).data, [devices[2]]);
 });

@@ -1,10 +1,12 @@
+import type { Txn } from "./types";
+import { dedupeImportedTxns, mergeImportedTxns } from "./finance/dedupe";
 import type { CloudData } from "./store";
 import { queueVaultConflict } from "./vaultConflicts";
 
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
-function equal(a: unknown, b: unknown): boolean {
+export function equal(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (Array.isArray(a) && Array.isArray(b)) {
     return a.length === b.length && a.every((value, i) => equal(value, b[i]));
@@ -35,8 +37,11 @@ function arrayKey(value: unknown, field: string): string {
 }
 
 function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean, field: string): unknown {
-  if (equal(local, remote) || (hasBase && equal(remote, base))) return local;
-  if (hasBase && equal(local, base)) return remote;
+  // Different import IDs must meet even when one entire array matches the baseline.
+  if (field !== "txns" || !Array.isArray(local) || !Array.isArray(remote)) {
+    if (equal(local, remote) || (hasBase && equal(remote, base))) return local;
+    if (hasBase && equal(local, base)) return remote;
+  } else if (local === remote) return local;
   // A missing record without a baseline could be a deletion or a new entry.
   if (remote === undefined) return local;
   if (local === undefined) return remote;
@@ -52,11 +57,7 @@ function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean,
         const b = theirs.get(key);
         if (field === "txns" && object(a) && object(b) &&
             typeof a.id === "string" && typeof b.id === "string" && a.id !== b.id) {
-          // Independent imports share a key. Give the smaller ID local precedence
-          // on ties (including importBatch), even when devices swap sides.
-          const [first, second] = a.id < b.id ? [a, b] : [b, a];
-          const row = merge(first, second, before.get(key), hasBase, field);
-          return object(row) ? { ...row, id: first.id } : row;
+          return mergeImportedTxns([a, b] as unknown as Txn[], before.get(key) as Txn | undefined);
         }
         return merge(a, b, before.get(key), hasBase, field);
       })
@@ -79,6 +80,12 @@ function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean,
   return local;
 }
 
+export function cleanCloudImports(data: CloudData): CloudData {
+  if (!Array.isArray(data.txns)) return data;
+  const txns = dedupeImportedTxns(data.txns);
+  return txns === data.txns ? data : { ...data, txns };
+}
+
 export function mergeCloudData(local: CloudData, remote: CloudData, base?: CloudData): CloudData {
   if (typeof local.vaultBlob === "string" && typeof remote.vaultBlob === "string" &&
       local.vaultBlob !== remote.vaultBlob &&
@@ -87,6 +94,10 @@ export function mergeCloudData(local: CloudData, remote: CloudData, base?: Cloud
     // Persist before returning so a storage failure cannot discard the remote vault.
     queueVaultConflict(remote.vaultBlob);
   }
+  // Normalize before equality shortcuts and before indexing rows by key.
+  local = cleanCloudImports(local);
+  remote = cleanCloudImports(remote);
+  if (base) base = cleanCloudImports(base);
   // Older snapshots omit newer top-level slices. Omission is not a deletion.
   return Object.fromEntries(Object.keys({ ...local, ...remote }).map((key) => {
     const field = key as keyof CloudData;
