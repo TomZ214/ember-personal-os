@@ -53,7 +53,7 @@ function sourceLoader(mocks = {}, globals = {}) {
   return (file) => load(path.join(root, file));
 }
 
-function syncFixture({ family = true, localStorage = storage(), inbox = family ? [{ id: "family-task", title: "Family task" }] : [], toast = () => {} } = {}) {
+function syncFixture({ family = true, clientReady, localStorage = storage(), inbox = family ? [{ id: "family-task", title: "Family task" }] : [], toast = () => {} } = {}) {
   let effect, auth;
   let session = { user: { id: "user", email: "test@example.com" } };
   let pulls = 0, claims = 0, pushes = 0;
@@ -103,7 +103,7 @@ function syncFixture({ family = true, localStorage = storage(), inbox = family ?
   const crypto = load("src/lib/crypto.ts");
   const { useEmber } = load("src/lib/store.ts");
   mocks["@/lib/cloud"] = {
-    ...cloud, supabase: async () => sb, cloudConfigured: () => true,
+    ...cloud, supabase: async () => { if (clientReady) await clientReady; return sb; }, cloudConfigured: () => true,
     deviceId: () => "device",
     pullCloud: async (uid) => { pulls++; return pull(uid); },
     pushCloud: async (uid, data, previous, isCurrent, expectedOwner = uid) => {
@@ -3473,6 +3473,83 @@ test("family inbox reports the confirmed batch when a later receipt is missing",
   await f.run(0);
   assert.deepEqual(f.acknowledgements.map((ids) => ids.length), [200]);
   assert.deepEqual(toasts, ["200 neue Aufgaben von der Familie"]);
+});
+
+// Cloud sync audit 1: a legacy timestamp identifies no account.
+test("a legacy stamp newer than this account's cloud row never uploads the local data there", async (t) => {
+  // account A synced here at 13:00; account B (cloud row from 12:01) signs in
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  f.useEmber.setState({ tasks: [{ id: "a", title: "Private A" }] });
+  const row = remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] });
+  f.setRemote("user", row);
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.cloudSyncNow();
+  await f.run(2500);
+  // clean local data: B's cloud replaces it, nothing of A goes up
+  assert.ok(f.uploads.every((upload) => upload.data.tasks.every((task) => task.id !== "a")), "A's task never uploaded");
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["b"]);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.ok(f.uploads.every((upload) => upload.previous === row.updated_at), "only B's own row is written");
+});
+
+test("pending legacy edits facing an older cloud row wait for the account question", async (t) => {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  f.localStorage.setItem(f.cloud.SYNC_DIRTY_KEY, "1");
+  f.useEmber.setState({ tasks: [{ id: "a", title: "Private A" }] });
+  f.setRemote("user", remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] }));
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.cloudSyncNow();
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), null);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: null, accountId: "user", hasCloudData: true,
+  });
+});
+
+test("an empty legacy store loads the cloud even when the old sync stamp is newer", async (t) => {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  const row = remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] });
+  f.setRemote("user", row);
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, null);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.equal(f.localStorage.getItem(f.cloud.LAST_SYNC_KEY), row.updated_at);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["b"]);
+  assert.equal(f.uploads.length, 0);
+});
+
+// Cloud sync audit 3: observe edits before the Supabase import resolves.
+test("edits during the Supabase import merge with the first newer cloud snapshot", async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  const f = syncFixture({ family: false, clientReady: promise });
+  f.localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "user");
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T10:00:00Z");
+  t.after(f.setup());
+  await f.run(0);
+  f.change();
+  await f.run(2500);
+  assert.deepEqual(f.counters(), { pulls: 0, claims: 0, pushes: 0 });
+  const row = remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "remote", title: "Remote edit" }] });
+  f.setRemote("user", row);
+  resolve();
+  await f.run(0);
+  const titles = ["Local edit", "Remote edit"];
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.title).sort(), titles);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  await f.run(2500);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].previous, row.updated_at);
+  assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.title).sort(), titles);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
 });
 
 // Audit 12: IndexedDB transaction aborts and connection lifetime.
