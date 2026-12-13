@@ -4148,3 +4148,60 @@ test("mergeLocalData rechecks the owner when its cloud pull finishes", async (t)
     kind: "foreign-local-data", previousAccountId: "other", accountId: "user", hasCloudData: true, canMerge: false,
   });
 });
+
+// Task board: cards move by touch as well as by mouse.
+test("board drop targets: the carried card stays put over its own gap and lands between the others", () => {
+  const { cardBefore, nearestColumn, edgeStep, sameTarget } = sourceLoader()("src/components/tasks/boardDrop.ts");
+  const box = (top, height = 60, left = 0, width = 300) => ({ left, top, right: left + width, bottom: top + height });
+  const cards = [{ id: "a", box: box(100) }, { id: "b", box: box(168) }, { id: "c", box: box(236) }];
+  assert.equal(cardBefore(cards, 90, "x"), "a", "above every card: first place");
+  assert.equal(cardBefore(cards, 125, "x"), "a", "upper half of a card: in front of it");
+  assert.equal(cardBefore(cards, 140, "x"), "b", "lower half of a card: behind it");
+  assert.equal(cardBefore(cards, 164, "x"), "b", "the gap between two cards");
+  assert.equal(cardBefore(cards, 400, "x"), undefined, "below every card: the end");
+  // over the carried card itself it keeps its place instead of jumping to the end
+  for (const y of [170, 200, 225]) assert.equal(cardBefore(cards, y, "b"), "c");
+  assert.equal(cardBefore(cards, 300, "c"), undefined);
+
+  const row = ["backlog", "todo", "doing", "done"].map((id, i) => ({ id, box: box(80, 400, i * 318, 306) }));
+  assert.equal(nearestColumn(row, 400, 200).id, "todo", "inside a column");
+  assert.equal(nearestColumn(row, 309, 200).id, "backlog", "in the gap, nearer the left column");
+  assert.equal(nearestColumn(row, 316, 200).id, "todo", "in the gap, nearer the right column");
+  assert.equal(nearestColumn(row, 700, 900).id, "doing", "below the board: the column under the finger");
+  const grid = [
+    { id: "backlog", box: box(0, 200, 0, 300) }, { id: "todo", box: box(0, 200, 320, 300) },
+    { id: "doing", box: box(220, 200, 0, 300) }, { id: "done", box: box(220, 200, 320, 300) },
+  ];
+  assert.equal(nearestColumn(grid, 500, 300).id, "done", "two rows of columns on a tablet");
+  assert.equal(nearestColumn([], 0, 0), undefined);
+
+  assert.equal(edgeStep(0, 56), 0);
+  assert.equal(edgeStep(-5, 56), 0);
+  assert.ok(edgeStep(10, 56) < edgeStep(40, 56), "faster deeper in the zone");
+  assert.equal(edgeStep(56, 56, 14), 14);
+  assert.equal(edgeStep(500, 56, 14), 14, "never past the maximum");
+  assert.ok(sameTarget({ column: "todo", beforeId: "a" }, { column: "todo", beforeId: "a" }));
+  assert.ok(!sameTarget({ column: "todo" }, { column: "todo", beforeId: "a" }));
+  assert.ok(!sameTarget(null, { column: "todo" }));
+});
+
+test("the task board carries cards by touch, not by HTML drag and drop", () => {
+  const page = readFileSync(path.join(root, "src/app/tasks/page.tsx"), "utf8");
+  const hook = readFileSync(path.join(root, "src/components/tasks/useBoardDrag.ts"), "utf8");
+  // HTML drag and drop never worked by touch on iPhone; it must not come back
+  assert.doesNotMatch(page, /\bdraggable\b|onDragStart|onDragOver|dataTransfer/);
+  assert.match(page, /useBoardDrag\(scroller,/);
+  assert.match(page, /data-board-card=\{task\.id\}/);
+  assert.match(page, /data-board-col=\{col\.status\}/);
+  // a resting finger lifts the card: no text selection or callout on it
+  assert.match(page, /select-none[^"]*\[-webkit-touch-callout:none\]/);
+  // the click that ends a carry must not open the card
+  assert.match(page, /onClick=\{\(\) => !clickBlocked\(\) && onEdit\(task\)\}/);
+  // iOS only lets touchmove be cancelled when a non-passive listener already
+  // exists as the touch begins, so it is registered with the board, not later
+  const effect = hook.slice(hook.indexOf("root.addEventListener(\"touchstart\""));
+  assert.match(effect, /window\.addEventListener\("touchmove", onTouchMove, \{ passive: false \}\)/);
+  const onTouchStart = hook.slice(hook.indexOf("const onTouchStart"), hook.indexOf("const onTouchMove"));
+  assert.doesNotMatch(onTouchStart, /addEventListener/);
+  assert.match(hook, /if \(s\.active && e\.cancelable\) e\.preventDefault\(\);/);
+});
