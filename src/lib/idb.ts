@@ -6,6 +6,10 @@ const STORE = "blobs";
 export function createDatabase(name: string, upgrade: (db: IDBDatabase) => void) {
   let connection: Promise<IDBDatabase> | undefined;
 
+  function clear(pending: Promise<IDBDatabase>) {
+    if (connection === pending) connection = undefined;
+  }
+
   function open(): Promise<IDBDatabase> {
     if (connection) return connection;
     const pending = new Promise<IDBDatabase>((resolve, reject) => {
@@ -13,12 +17,9 @@ export function createDatabase(name: string, upgrade: (db: IDBDatabase) => void)
       req.onupgradeneeded = () => upgrade(req.result);
       req.onsuccess = () => {
         const db = req.result;
-        const clear = () => {
-          if (connection === pending) connection = undefined;
-        };
-        db.onclose = clear;
+        db.onclose = () => clear(pending);
         db.onversionchange = () => {
-          clear();
+          clear(pending);
           db.close();
         };
         resolve(db);
@@ -26,7 +27,7 @@ export function createDatabase(name: string, upgrade: (db: IDBDatabase) => void)
       req.onerror = () => reject(req.error);
     });
     connection = pending;
-    pending.catch(() => { connection = undefined; });
+    pending.catch(() => clear(pending));
     return pending;
   }
 
@@ -35,9 +36,22 @@ export function createDatabase(name: string, upgrade: (db: IDBDatabase) => void)
     mode: IDBTransactionMode,
     run: (tx: IDBTransaction) => IDBRequest<T> | void,
   ): Promise<T | undefined> {
-    const db = await open();
+    let tx: IDBTransaction;
+    for (let attempt = 0; ; attempt++) {
+      const pending = open();
+      const db = await pending;
+      try {
+        tx = db.transaction(stores, mode);
+        break;
+      } catch (error) {
+        if ((error as { name?: unknown } | null)?.name !== "InvalidStateError") throw error;
+        clear(pending);
+        db.close();
+        if (attempt > 0) throw error;
+      }
+    }
+
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(stores, mode);
       tx.onabort = () => reject(tx.error ?? new DOMException("Transaction aborted", "AbortError"));
       tx.onerror = (event) => reject(tx.error ?? (event.target as IDBRequest)?.error ?? new Error("Transaction failed"));
       const request = run(tx);
