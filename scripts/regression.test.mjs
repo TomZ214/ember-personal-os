@@ -2082,8 +2082,10 @@ test("M9: the cron retries a failed device, keeps successes and removes expired 
     from(table) {
       let finish, key;
       return {
-        select: () => table === "push_subscriptions" ? { data: devices } : {
-          in: async () => ({ data: [{ user_id: "u", data: {} }] }),
+        select: () => table === "push_subscriptions" ? {
+          order: () => ({ range: (from, to) => ({ data: devices.slice(from, to + 1) }) }),
+        } : {
+          in: () => ({ overrideTypes: () => ({ data: [{ user_id: "u" }] }) }),
         },
         update(row) { finish = () => ledger.set(key, row); return this; },
         delete() { finish = () => ledger.delete(key); return this; },
@@ -2637,7 +2639,12 @@ test("push dedupe: the schema and upgrade reserve the ledger row without an expi
   assert.match(upgrade, /on conflict \(user_id, key\) do nothing;/);
 });
 
-function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] } = {}) {
+function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], stateError } = {}) {
+  const warnings = [];
+  const errors = [];
+  const ranges = [];
+  const batches = [];
+  const states = new Map();
   let now = Date.parse("2026-12-04T09:00:00Z");
   let updates = 0;
   const deliveries = [];
@@ -2648,19 +2655,45 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
   const devices = endpoints.map((id) => ({
     user_id: "u", endpoint: `https://fcm.googleapis.com/${id}`, tz: "UTC", p256dh: "key", auth: "secret",
   }));
+  const hasUser = (id) => devices.some((device) => device.user_id === id);
   const sb = {
     async rpc(name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) {
       assert.equal(name, "claim_push_delivery");
-      assert.equal(p_user_id, "u");
+      assert.ok(hasUser(p_user_id));
       claims.push(p_delivery_key);
       if (ledger.has(p_notification_key) || ledger.has(p_delivery_key)) return { data: false };
       ledger.set(p_delivery_key, { sent_at: new Date(now).toISOString(), claim_id: p_claim_id });
       return { data: true };
     },
     from(table) {
-      if (table === "push_subscriptions") return { select: async () => ({ data: devices }) };
+      if (table === "push_subscriptions") return {
+        select: () => ({
+          data: devices.slice(0, 1000),
+          order(column) {
+            assert.equal(column, "endpoint");
+            const sorted = [...devices].sort((a, b) => a.endpoint.localeCompare(b.endpoint));
+            return { range(from, to) {
+              ranges.push([from, to]);
+              return { data: sorted.slice(from, to + 1) };
+            } };
+          },
+        }),
+      };
       if (table === "os_state") return {
-        select: () => ({ in: async () => ({ data: [{ user_id: "u", data: state }] }) }),
+        select: (fields) => ({
+          in(column, ids) {
+            assert.equal(column, "user_id");
+            batches.push(ids.length);
+            const rows = ids.map((user_id) => {
+              assert.ok(hasUser(user_id));
+              const data = states.get(user_id) ?? state;
+              if (!fields.includes("->")) return { user_id, data };
+              return { user_id, tasks: data.tasks, events: data.events, notifications: data.settings?.notifications };
+            });
+            const result = stateError ? { error: stateError } : { data: rows };
+            return { ...result, overrideTypes: () => result };
+          },
+        }),
       };
       assert.equal(table, "push_log");
       let key;
@@ -2680,7 +2713,7 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
           return this;
         },
         eq(column, value) {
-          if (column === "user_id") assert.equal(value, "u");
+          if (column === "user_id") assert.ok(hasUser(value));
           if (column === "key") key = value;
           if (column === "claim_id") {
             if (ledger.get(key)?.claim_id === value) return finish();
@@ -2707,14 +2740,14 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
       static now() { return now; }
     },
     URL,
-    console: { error() {} },
+    console: { error: (...args) => errors.push(args), warn: (...args) => warnings.push(args) },
     process: { env: {
       ...supabaseEnv, CRON_SECRET: "secret", SUPABASE_SERVICE_ROLE_KEY: "service",
       NEXT_PUBLIC_VAPID_PUBLIC_KEY: "public", VAPID_PRIVATE_KEY: "private",
     } },
   })("src/app/api/cron/push/route.ts");
   return {
-    deliveries, ledger, claims, task,
+    deliveries, ledger, claims, task, devices, states, warnings, errors, ranges, batches,
     advance: (minutes) => { now += minutes * 60_000; },
     run: async () => {
       const response = await GET(new Request("https://ember.example/api/cron/push", {
@@ -3466,6 +3499,53 @@ test("IndexedDB reuses each connection until versionchange or close", async () =
   assert.equal(connections.length, 4);
 });
 
+// Audit 9: concurrent Finanzguru imports must converge across devices.
+test("cloud merge counts each Finanzguru occurrence once across independent stores", () => {
+  const { parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const table = [
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["02.11.2026", "-9,99", "Premium"],
+  ];
+  function device(importBatch) {
+    const { useEmber } = sourceLoader({}, { window: {} })("src/lib/store.ts");
+    const { rows } = parseImport(table);
+    assert.equal(useEmber.getState().importTxns(rows.map((row) => ({ ...row, importBatch }))), 3);
+    return { txns: useEmber.getState().txns };
+  }
+  const a = device("batch-a");
+  const b = device("batch-b");
+  for (const base of [undefined, { txns: [] }]) {
+    const merged = mergeCloudData(a, b, base);
+    assert.equal(merged.txns.length, 3);
+    assert.equal(merged.txns.filter((row) => row.amount === 3.2).length, 2);
+    assert.deepEqual(merged, mergeCloudData(b, a, base));
+    assert.deepEqual(merged, mergeCloudData(merged, merged, base));
+    assert.deepEqual(merged, mergeCloudData(merged, b, base));
+    for (const [i, row] of merged.txns.entries()) {
+      assert.equal(row.importKey, a.txns[i].importKey);
+      assert.equal(row.id, [a.txns[i].id, b.txns[i].id].sort()[0]);
+    }
+  }
+});
+
+test("cloud merge keeps newer import data, manual IDs and baseline deletions", () => {
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const manual = { id: "fg:a:1", amount: 5 };
+  const old = { id: "a", importKey: "fg:a:1", note: "old", updatedAt: 1 };
+  const fresh = { ...old, id: "b", note: "new", updatedAt: 2 };
+  const a = { txns: [old, manual] };
+  const b = { txns: [fresh, manual] };
+  for (const merged of [mergeCloudData(a, b), mergeCloudData(b, a)]) {
+    assert.deepEqual(structuredClone(merged.txns), [{ ...fresh, id: "a" }, manual]);
+  }
+  const deleted = { txns: [manual] };
+  const extended = { txns: [...a.txns, { ...manual, id: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(deleted, extended, a).txns), extended.txns.slice(1));
+});
+
 // Audit 4: malformed family repeat rules must never hang or spawn another task.
 test("invalid rules stay one-off through inbox import, completion and direct scheduling", async (t) => {
   const monthly = (fields) => ({ freq: "monthly", interval: 1, monthly: fields });
@@ -3577,4 +3657,50 @@ test("every rule the repeat picker can save passes sanitizeRepeatRule", () => {
     assert.match(source, /repeatRuleComplete/, file);
     assert.doesNotMatch(source, /repeat\.freq === "none" \? (undefined|null) : repeat,/, file);
   }
+});
+
+// Push cron: isolate bad user data and read all subscriptions and reminder states.
+test("push cron: invalid timezone uses UTC without logging private data", async () => {
+  const cron = pushCronFixture();
+  Object.assign(cron.devices[0], { user_id: "12345678-private", tz: "Invalid/private" });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1, sent: 1, failed: 0 });
+  assert.equal(cron.warnings.length, 1);
+  assert.match(cron.warnings.flat().join(" "), /UTC/);
+  assert.doesNotMatch(JSON.stringify(cron.warnings), /private|googleapis|secret/);
+});
+
+test("push cron: broken tasks and invalid timezone do not block the next user", async () => {
+  const cron = pushCronFixture({ endpoints: ["first", "second"] });
+  Object.assign(cron.devices[0], { user_id: "12345678-private", tz: "Invalid/private" });
+  cron.states.set(cron.devices[0].user_id, { tasks: [null] });
+  assert.deepEqual(await cron.run(), { status: 200, users: 2, sent: 1, failed: 1 });
+  assert.equal(cron.errors.length, 1);
+  assert.doesNotMatch(JSON.stringify(cron.errors), /private|googleapis|secret/);
+  assert.deepEqual(cron.deliveries, [cron.devices[1].endpoint]);
+});
+
+test("push cron: os_state query errors fail the run", async () => {
+  const cron = pushCronFixture({ stateError: { message: "state unavailable" } });
+  const result = await cron.run();
+  assert.equal(result.status, 500);
+  assert.ok(result.error);
+  assert.equal(cron.deliveries.length, 0);
+});
+
+test("push cron: reads past 1000 subscriptions and batches state queries", async () => {
+  const cron = pushCronFixture({ endpoints: Array.from({ length: 1001 }, (_, i) => String(i)) });
+  cron.devices.forEach((device, i) => { device.user_id = `user-${i}`; });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1001, sent: 1001, failed: 0 });
+  assert.deepEqual(cron.ranges, [[0, 999], [1000, 1999], [2000, 2999]]);
+  assert.deepEqual(cron.batches, [...Array(10).fill(100), 1]);
+  assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint).sort());
+});
+
+test("push cron: a device without a stored zone still uses Europe/Berlin", async () => {
+  const cron = pushCronFixture();
+  cron.devices[0].tz = "";
+  const result = await cron.run();
+  assert.equal(result.status, 200);
+  assert.equal(result.failed, 0);
+  assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
 });
