@@ -3447,7 +3447,7 @@ test("pending legacy edits facing an older cloud row wait for the account questi
   assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), null);
   assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
   assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
-    kind: "foreign-local-data", previousAccountId: null, accountId: "user", hasCloudData: true,
+    kind: "foreign-local-data", previousAccountId: null, accountId: "user", hasCloudData: true, canMerge: true,
   });
 });
 
@@ -3489,4 +3489,113 @@ test("edits during the Supabase import merge with the first newer cloud snapshot
   assert.equal(f.uploads[0].previous, row.updated_at);
   assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.title).sort(), titles);
   assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+});
+
+async function pendingLegacySync(t, owner = null) {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T10:00:00Z");
+  f.localStorage.setItem(f.cloud.SYNC_DIRTY_KEY, "1");
+  if (owner !== null) f.localStorage.setItem(f.cloud.SYNC_OWNER_KEY, owner);
+  f.useEmber.setState({ tasks: [{ id: "a", title: "Private A" }] });
+  f.setRemote("user", remoteRow({
+    ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }],
+  }, "2026-11-02T11:00:00Z"));
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.cloudSyncNow();
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), owner);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  assert.equal(f.localStorage.getItem(f.cloud.LAST_SYNC_KEY), "2026-11-02T10:00:00Z");
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: owner, accountId: "user",
+    hasCloudData: true, canMerge: owner === null,
+  });
+  return f;
+}
+
+test("pending legacy edits wait for explicit consent before merging with a newer cloud row", async (t) => {
+  const f = await pendingLegacySync(t);
+  await f.api.mergeLocalData();
+  await f.run(2500);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, null);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id).sort(), ["a", "b"]);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].uid, "user");
+  assert.equal(f.uploads[0].previous, "2026-11-02T11:00:00Z");
+  assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.id).sort(), ["a", "b"]);
+});
+
+test("startFresh discards pending legacy edits without uploading them to the newer account", async (t) => {
+  const f = await pendingLegacySync(t);
+  await f.api.startFresh();
+  await f.run(2500);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, null);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["b"]);
+  assert.equal(f.uploads.length, 0);
+});
+
+test("mergeLocalData cannot merge pending edits belonging to a known different account", async (t) => {
+  const f = await pendingLegacySync(t, "other");
+  const question = f.api.useCloudStatus.getState().accountChoice;
+  await f.api.mergeLocalData();
+  await f.run(2500);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, question);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "other");
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.equal(f.uploads.length, 0);
+});
+
+test("pending changes in an empty unowned store still require a choice and cannot merge into an empty account", async (t) => {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.SYNC_DIRTY_KEY, "1");
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.mergeLocalData();
+  await f.run(2500);
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: null, accountId: "user", hasCloudData: false, canMerge: false,
+  });
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), null);
+  assert.equal(f.uploads.length, 0);
+});
+
+test("explicit merge uses the pre-edit baseline even when the legacy stamp is newer", async (t) => {
+  const f = syncFixture({ family: false });
+  const deleted = { id: "deleted", title: "Deleted here" };
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  f.useEmber.setState({ tasks: [deleted] });
+  f.setRemote("user", remoteRow({
+    ...f.cloud.emptyCloudData(), tasks: [deleted, { id: "remote", title: "Remote addition" }],
+  }));
+  t.after(f.setup());
+  f.useEmber.setState({ tasks: [] });
+  await f.run(0);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice?.canMerge, true);
+  await f.api.mergeLocalData();
+  assert.equal(f.uploads.length, 1);
+  assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.id), ["remote"]);
+});
+
+test("mergeLocalData rechecks the owner when its cloud pull finishes", async (t) => {
+  const f = await pendingLegacySync(t);
+  const { promise, resolve } = Promise.withResolvers();
+  f.setPull(() => promise);
+  const merging = f.api.mergeLocalData();
+  f.localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "other");
+  resolve(remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] }));
+  await merging;
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "other");
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: "other", accountId: "user", hasCloudData: true, canMerge: false,
+  });
 });
