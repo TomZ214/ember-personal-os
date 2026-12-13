@@ -3465,3 +3465,116 @@ test("IndexedDB reuses each connection until versionchange or close", async () =
   await Promise.all([files.deleteBlob("a"), files.deleteBlob("b"), media.deleteMedia("b")]);
   assert.equal(connections.length, 4);
 });
+
+// Audit 4: malformed family repeat rules must never hang or spawn another task.
+test("invalid rules stay one-off through inbox import, completion and direct scheduling", async (t) => {
+  const monthly = (fields) => ({ freq: "monthly", interval: 1, monthly: fields });
+  const daily = { freq: "daily", interval: 1 };
+  const invalid = [
+    false, "daily", [], {}, { interval: 1 }, { ...daily, freq: "constructor" },
+    ...[0, -1, 0.5, NaN, Infinity, "2"].map((interval) => ({ ...daily, interval })),
+    ...["2", [7], [-1], [1.5], ["2"], [null]].map((weekdays) => ({ freq: "weekly", interval: 1, weekdays })),
+    monthly({}), monthly({ mode: "other" }), monthly({ mode: "weekday", weekday: 2 }),
+    ...[0, 32, "1"].map((day) => monthly({ mode: "day", day })),
+    ...[0, 5, "1"].map((nth) => monthly({ mode: "weekday", nth, weekday: 2 })),
+    ...[undefined, 7, -1, "2", null, 2.5].map((weekday) => monthly({ mode: "weekday", nth: 1, weekday })),
+    monthly({ mode: "weekday", nth: -1, weekday: 7 }),
+    ...[null, "forever", {}, { kind: "count", count: 0 }, { kind: "count", count: "2" },
+      { kind: "until" }, { kind: "until", date: "2027-02-29" }].map((end) => ({ ...daily, end })),
+  ];
+  const due = "2027-01-01";
+  const inbox = invalid.map((repeat, i) => ({ id: "bad-" + i, title: "Bad", due, recurrence: "daily", repeat }));
+  const valid = monthly({ mode: "weekday", nth: -1, weekday: 5 });
+  inbox.push({ id: "good", title: "Good", due, repeat: valid });
+  const f = syncFixture({ inbox });
+  t.after(f.setup());
+  await f.run(0);
+  const { nextOccurrence, ruleForTask } = sourceLoader()("src/lib/recurrence.ts");
+  assert.equal(f.state.tasks.length, inbox.length);
+  for (const task of f.state.tasks) {
+    if (task.sharedId !== "good") {
+      assert.equal(task.repeat, undefined);
+      assert.equal(task.recurrence, "none");
+    }
+    f.state.updateTask(task.id, { status: "done" });
+  }
+  const pending = f.state.tasks.filter((task) => task.status === "todo");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].due, "2027-02-26");
+  for (const repeat of invalid) {
+    assert.equal(ruleForTask({ repeat }).freq, "none");
+    assert.equal(vm.runInNewContext("nextOccurrence(repeat, due)", { nextOccurrence, repeat, due }, { timeout: 500 }), null);
+  }
+  assert.equal(nextOccurrence(monthly({ mode: "weekday", nth: 4, weekday: 0 }), due).date, "2027-02-28");
+  assert.equal(nextOccurrence({ freq: "weekly", interval: 1, weekdays: [0, 6] }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ ...daily, end: { kind: "until", date: "2028-02-29" } }, "2028-02-28").date, "2028-02-29");
+  // older rules without an interval and long intervals from the picker keep repeating
+  assert.equal(nextOccurrence({ freq: "daily" }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: null }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: 400 }, due).date, "2028-02-05");
+  // numbers older pickers stored are rounded down and capped, not dropped
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1500 } }).interval, 999);
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1.5 } }).interval, 1);
+  assert.equal(JSON.stringify(ruleForTask({ repeat: { ...daily, end: { kind: "count", count: 2.5 } } }).end), '{"kind":"count","count":2}');
+});
+
+test("family RPC guards repeat JSON identically on fresh installs and upgrades", () => {
+  const definition = (file) => readFileSync(file, "utf8")
+    .match(/create or replace function public\.inbox_add_task\([\s\S]*?\$\$;/)[0];
+  const rpc = definition("supabase/schema.sql");
+  assert.equal(definition("supabase/family.sql"), rpc);
+  assert.equal(definition("supabase/upgrades/2026-12-inbox-repeat.sql"), rpc);
+  assert.match(rpc, /jsonb_typeof\(task_repeat\) <> 'object'/);
+  assert.match(rpc, /octet_length\(task_repeat::text\) > 2048/);
+  assert.match(rpc, /coalesce\(task_repeat ->> 'freq', ''\) not in/);
+  assert.match(rpc, /task_repeat := null;\s+task_recurrence := 'none';/);
+});
+
+// Every rule the repeat picker can save must survive sanitizeRepeatRule, so a
+// repeat never disappears silently when the task is saved or reopened.
+test("every rule the repeat picker can save passes sanitizeRepeatRule", () => {
+  const { sanitizeRepeatRule, clampRepeatNumber, repeatRuleComplete, REPEAT_MAX } = sourceLoader()("src/lib/recurrence.ts");
+  const picker = readFileSync(path.join(root, "src/components/tasks/RepeatPicker.tsx"), "utf8");
+  // the picker stores typed numbers only through clampRepeatNumber
+  assert.equal((picker.match(/clampRepeatNumber\(e\.target\.value\)/g) ?? []).length, 2);
+  assert.doesNotMatch(picker, /Number\(e\.target\.value\) \|\| 1/);
+  const freqs = [...picker.matchAll(/\{ value: "(\w+)", en:/g)].map((m) => m[1]);
+  assert.equal(freqs.length, 8);
+  // whatever someone types into "every" / "after … times"
+  const typed = ["", "0", "-3", "1", "1.5", "7", "999", "1000", "1500", "1e9", "abc", "  "];
+  for (const raw of typed) {
+    const n = clampRepeatNumber(raw);
+    assert.ok(Number.isInteger(n) && n >= 1 && n <= REPEAT_MAX, `${JSON.stringify(raw)} -> ${n}`);
+  }
+  const monthly = [undefined, { mode: "day" }, ...[1, 2, 3, 4, -1].flatMap((nth) => [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ mode: "weekday", nth, weekday })))];
+  const weekdays = [undefined, [], [1], [0, 6], [0, 1, 2, 3, 4, 5, 6]];
+  const ends = [undefined, { kind: "forever" }, { kind: "until", date: "" }, { kind: "until", date: "2027-12-31" },
+    ...typed.map((raw) => ({ kind: "count", count: clampRepeatNumber(raw) }))];
+  let checked = 0;
+  for (const freq of freqs) for (const raw of typed) for (const end of ends) {
+    const variants = freq === "weekly" ? weekdays.map((w) => ({ weekdays: w }))
+      : freq === "monthly" ? monthly.map((m) => ({ monthly: m })) : [{}];
+    for (const extra of variants) {
+      const rule = { freq, interval: clampRepeatNumber(raw), end, ...extra };
+      if (freq === "none") continue; // saved as "no repeat", never stored as a rule
+      if (!repeatRuleComplete(rule)) {
+        // "until" without a date: the save buttons stay disabled
+        assert.equal(rule.end.kind, "until");
+        assert.equal(rule.end.date, "");
+        continue;
+      }
+      const clean = sanitizeRepeatRule(rule);
+      assert.ok(clean, JSON.stringify(rule));
+      assert.equal(clean.interval, rule.interval);
+      checked++;
+    }
+  }
+  assert.ok(checked > 1000);
+  // both save paths check the rule and block "until" without a date instead of dropping it
+  for (const file of ["src/app/tasks/page.tsx", "src/app/add/[token]/page.tsx"]) {
+    const source = readFileSync(path.join(root, file), "utf8");
+    assert.match(source, /sanitizeRepeatRule\(repeat\)/, file);
+    assert.match(source, /repeatRuleComplete/, file);
+    assert.doesNotMatch(source, /repeat\.freq === "none" \? (undefined|null) : repeat,/, file);
+  }
+});
