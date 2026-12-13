@@ -14,7 +14,7 @@ import { cloudSyncNow, useCloudStatus } from "@/hooks/useCloudSync";
 import { useEmber, useHydrated } from "@/lib/store";
 import { friendlyDay, todayKey } from "@/lib/dates";
 import { reminderKey, useLang, useT } from "@/lib/i18n";
-import { defaultRule, repeats, repeatShort, ruleForTask } from "@/lib/recurrence";
+import { defaultRule, repeatRuleComplete, repeats, repeatShort, ruleForTask, sanitizeRepeatRule } from "@/lib/recurrence";
 import {
   PRIORITY_META, REMINDER_OPTIONS, type Priority, type RepeatRule, type Task, type TaskRecurrence,
   type TaskStatus,
@@ -413,8 +413,16 @@ function TaskEditor({ open, task, onClose }: { open: boolean; task?: Task; onClo
 
   const dueWeekday = due ? parseISO(due).getDay() : undefined;
 
+  const repeatReady = repeatRuleComplete(repeat);
+
   const save = () => {
-    if (!title.trim()) return;
+    if (!title.trim() || !repeatReady) return;
+    // never drop a repeat silently: if the rule can't be stored, say so and keep the editor open
+    const rule = repeat.freq === "none" ? undefined : sanitizeRepeatRule(repeat);
+    if (repeat.freq !== "none" && !rule) {
+      toast(t("tasks.repeatInvalid"), "error");
+      return;
+    }
     const patch = {
       title: title.trim(),
       notes: notes.trim() || undefined,
@@ -423,7 +431,7 @@ function TaskEditor({ open, task, onClose }: { open: boolean; task?: Task; onClo
       due: due || undefined,
       time: due && time ? time : undefined, // a time only makes sense with a date
       tags: tags.split(",").map((x) => x.trim()).filter(Boolean),
-      repeat: repeat.freq === "none" ? undefined : repeat,
+      repeat: rule,
       recurrence: "none" as TaskRecurrence, // superseded by `repeat`
       reminder: due ? reminder : null, // reminders need a due date
       subtasks: subs,
@@ -576,7 +584,7 @@ function TaskEditor({ open, task, onClose }: { open: boolean; task?: Task; onClo
           )}
           <div className="flex gap-2">
             <Button variant="ghost" onClick={onClose}>{t("action.cancel")}</Button>
-            <Button variant="primary" onClick={save} disabled={!title.trim()}>
+            <Button variant="primary" onClick={save} disabled={!title.trim() || !repeatReady}>
               {task ? t("tasks.save") : t("tasks.new")}
             </Button>
           </div>

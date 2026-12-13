@@ -9,7 +9,8 @@ import {
   reconcileSharedTasks, supabase, SYNC_DIRTY_KEY, SYNC_OWNER_KEY, type CloudRow,
 } from "@/lib/cloud";
 import { useEmber, type CloudData } from "@/lib/store";
-import { mergeCloudData } from "@/lib/cloudMerge";
+import { sanitizeRepeatRule } from "@/lib/recurrence";
+import { cleanCloudImports, equal, mergeCloudData } from "@/lib/cloudMerge";
 import { subscribeToVaultWrites } from "@/lib/crypto";
 import { refreshPushSubscription } from "@/lib/push";
 import { toast } from "@/components/ui/toast";
@@ -148,8 +149,8 @@ async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> 
           priority,
           due: t.due ?? undefined,
           time: t.time ?? undefined,
-          repeat: t.repeat ?? undefined,
-          recurrence: t.repeat ? "none" : recurrence,
+          repeat: sanitizeRepeatRule(t.repeat),
+          recurrence: t.repeat != null ? "none" : recurrence,
           sharedId: t.id,
         });
       }
@@ -211,14 +212,17 @@ function startEngine(): () => void {
   let baseline = localStorage.getItem(SYNC_DIRTY_KEY) ? undefined : observed;
 
   const dirty = () => revision !== 0 || !!localStorage.getItem(SYNC_DIRTY_KEY);
+  const markDirty = () => {
+    revision++;
+    // Keep the in-memory dirty revision if storage is full.
+    try { localStorage.setItem(SYNC_DIRTY_KEY, "1"); } catch { /* local storage unavailable */ }
+  };
   const localChange = () => {
     if (applyingRemote) return;
     const next = collectCloudData();
     if (!Object.keys(next).some((key) => next[key as keyof CloudData] !== observed[key as keyof CloudData])) return;
     observed = next;
-    revision++;
-    // Keep the in-memory dirty revision if storage is full.
-    try { localStorage.setItem(SYNC_DIRTY_KEY, "1"); } catch { /* local storage unavailable */ }
+    markDirty();
     scheduleUpload?.();
   };
   const unsubStore = useEmber.subscribe(localChange);
@@ -262,16 +266,34 @@ function startEngine(): () => void {
       localStorage.setItem(LAST_SYNC_KEY, at);
       set({ lastSync: at });
     };
+    const replaceSnapshot = (incoming: CloudData) => {
+      const data = cleanCloudImports(incoming);
+      apply(data);
+      baseline = observed;
+      revision = 0;
+      if (data !== incoming) markDirty();
+      else if (localStorage.getItem(SYNC_DIRTY_KEY)) localStorage.removeItem(SYNC_DIRTY_KEY);
+    };
     const receive = (row: CloudRow) => {
-      if (lastSync && Date.parse(row.updated_at) <= Date.parse(lastSync)) return false;
+      const incomingTime = Date.parse(row.updated_at);
+      const lastTime = lastSync ? Date.parse(lastSync) : -Infinity;
+      if (incomingTime < lastTime) return false;
+      if (incomingTime === lastTime) {
+        // Hydration can repair an already synced snapshot. Upload that repair
+        // without reapplying an old snapshot over unrelated local changes.
+        if (dirty() || cleanCloudImports(row.data) === row.data) return false;
+        const local = cleanCloudImports(observed);
+        if (local !== observed) apply(local);
+        markDirty();
+        return true;
+      }
       if (dirty()) {
         apply(mergeCloudData(collectCloudData(), row.data, baseline));
         // An in-flight upload only covers the snapshot it captured.
         revision++;
         baseline = { ...baseline, ...row.data };
       } else {
-        apply(row.data);
-        baseline = observed;
+        replaceSnapshot(row.data);
       }
       setLastSync(row.updated_at);
       return true;
@@ -391,10 +413,7 @@ function startEngine(): () => void {
           } else if (choice !== "merge" && (remote || choice === "fresh")) {
             // An interrupted replacement must not leave the new data labeled as the old account.
             localStorage.removeItem(SYNC_OWNER_KEY);
-            apply({ ...emptyCloudData(), ...remote?.data });
-            baseline = observed;
-            revision = 0;
-            localStorage.removeItem(SYNC_DIRTY_KEY);
+            replaceSnapshot({ ...emptyCloudData(), ...remote?.data });
           }
           // Inbox rows belong to their recipient. Retained tasks still deduplicate by sharedId.
           if (owner !== null || remote || choice === "fresh") {
@@ -468,9 +487,10 @@ function startEngine(): () => void {
             return;
           }
           try {
+            const previous = observed;
             if (receive(row)) {
               if (dirty()) schedule();
-              toast("Synced from another device", "info");
+              if (!equal(cleanCloudImports(previous), observed)) toast("Synced from another device", "info");
             }
           } catch (error) {
             setError(error);
