@@ -3448,7 +3448,7 @@ test("family inbox reports the confirmed batch when a later receipt is missing",
 });
 
 // Audit 12: IndexedDB transaction aborts and connection lifetime.
-function idbFixture(event) {
+function idbFixture(event, startTransaction = () => {}) {
   const connections = [];
   const indexedDB = {
     open(name) {
@@ -3456,6 +3456,7 @@ function idbFixture(event) {
         name,
         close() { this.closed = true; },
         transaction() {
+          startTransaction(db);
           const store = { put() {}, delete() {}, get: () => ({}), getAll: () => ({}) };
           const tx = { objectStore: () => store, error: null };
           queueMicrotask(() => tx[event]?.());
@@ -3703,4 +3704,55 @@ test("push cron: a device without a stored zone still uses Europe/Berlin", async
   assert.equal(result.status, 200);
   assert.equal(result.failed, 0);
   assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
+});
+
+test("IndexedDB reopens a stale cached connection once for blobs and ciphertext", async () => {
+  for (const access of [
+    ({ files }) => files.putBlob("a", new Blob()),
+    ({ media }) => media.getCipher("b"),
+  ]) {
+    const fixture = idbFixture("oncomplete");
+    await access(fixture);
+    const [stale] = fixture.connections;
+    stale.transaction = () => { throw new DOMException("Closed", "InvalidStateError"); };
+    await access(fixture);
+    assert.equal(fixture.connections.length, 2);
+    assert.equal(fixture.connections[1].name, stale.name);
+  }
+});
+
+test("IndexedDB propagates the second transaction start error without another retry", async () => {
+  const errors = [new DOMException("Closed", "InvalidStateError"), new Error("Retry failed")];
+  let attempts = 0;
+  const { files, connections } = idbFixture("oncomplete", () => {
+    if (attempts < errors.length) throw errors[attempts++];
+  });
+  await assert.rejects(files.putBlob("a", new Blob()), (error) => error === errors[1]);
+  assert.equal(connections.length, 2);
+});
+
+test("IndexedDB reopens after close and ignores late events from the old connection", async () => {
+  const { files, connections } = idbFixture("oncomplete");
+  await files.getBlob("a");
+  const [old] = connections;
+  old.onclose();
+  await files.getBlob("a");
+  assert.equal(connections.length, 2);
+  old.onversionchange();
+  old.onclose();
+  await files.getBlob("a");
+  assert.equal(connections.length, 2);
+});
+
+test("IndexedDB never retries a throwing transaction callback", async () => {
+  const { files, connections } = idbFixture("oncomplete");
+  const transaction = files.createDatabase("test", () => {});
+  let calls = 0;
+  const failure = new DOMException("Callback failed", "InvalidStateError");
+  await assert.rejects(transaction("store", "readwrite", () => {
+    calls++;
+    throw failure;
+  }), (error) => error === failure);
+  assert.equal(calls, 1);
+  assert.equal(connections.length, 1);
 });
