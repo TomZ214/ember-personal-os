@@ -4,6 +4,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { completionDayKey, dayKey, todayKey } from "./dates";
 import { advanceEnd, nextOccurrence as ruleNext, ruleExhausted, ruleForTask } from "./recurrence";
+import { dedupeImportedTxns } from "./finance/dedupe";
 import { purgeSeedData } from "./migrations";
 import { cleanProfile, emptyNutrition, type FoodEntry, type Food, type Meal, type NutritionProfile, type NutritionState } from "./nutrition";
 import { actOnPet, COATS, habitRewardKey, newPet, rewardPet, taskRewardKey, withPetDefaults, type PetAction, type PetState } from "./pet";
@@ -636,6 +637,7 @@ export const useEmber = create<EmberState>()(
         const p = (persisted ?? {}) as Partial<EmberState>;
         return {
           ...current, ...p,
+          txns: Array.isArray(p.txns) ? dedupeImportedTxns(p.txns) : current.txns,
           importedInboxIds: boundedInboxIds(Array.isArray(p.importedInboxIds)
             ? p.importedInboxIds.filter((id): id is string => typeof id === "string")
             : Object.keys(p.importedInboxIds ?? {})),
