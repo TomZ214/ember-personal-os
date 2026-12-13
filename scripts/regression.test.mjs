@@ -3447,6 +3447,58 @@ test("family inbox reports the confirmed batch when a later receipt is missing",
   assert.deepEqual(toasts, ["200 neue Aufgaben von der Familie"]);
 });
 
+// Audit 12: IndexedDB transaction aborts and connection lifetime.
+function idbFixture(event) {
+  const connections = [];
+  const indexedDB = {
+    open(name) {
+      const db = {
+        name,
+        close() { this.closed = true; },
+        transaction() {
+          const store = { put() {}, delete() {}, get: () => ({}), getAll: () => ({}) };
+          const tx = { objectStore: () => store, error: null };
+          queueMicrotask(() => tx[event]?.());
+          return tx;
+        },
+      };
+      connections.push(db);
+      const request = { result: db };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  };
+  const load = sourceLoader({}, { indexedDB, DOMException });
+  return { connections, files: load("src/lib/idb.ts"), media: load("src/lib/vaultMedia.ts") };
+}
+
+test("IndexedDB abort alone rejects all blob and media operations", async () => {
+  const { files, media } = idbFixture("onabort");
+  const operations = [
+    files.putBlob("a", new Blob()), files.getBlob("a"), files.deleteBlob("a"),
+    media.putMedia({ id: "b" }, new ArrayBuffer(0)), media.listMedia(),
+    media.getCipher("b"), media.deleteMedia("b"),
+  ];
+  await Promise.race([
+    Promise.all(operations.map((operation) => assert.rejects(operation, { name: "AbortError" }))),
+    new Promise((_, reject) => setImmediate(() => reject(new Error("Pending after abort")))),
+  ]);
+});
+
+test("IndexedDB reuses each connection until versionchange or close", async () => {
+  const { files, media, connections } = idbFixture("oncomplete");
+  await files.putBlob("a", new Blob());
+  await files.deleteBlob("a");
+  await media.putMedia({ id: "b" }, new ArrayBuffer(0));
+  await media.deleteMedia("b");
+  assert.deepEqual(connections.map((db) => db.name), ["ember-files", "ember-vault-media"]);
+  connections[0].onversionchange();
+  assert.equal(connections[0].closed, true);
+  connections[1].onclose();
+  await Promise.all([files.deleteBlob("a"), files.deleteBlob("b"), media.deleteMedia("b")]);
+  assert.equal(connections.length, 4);
+});
+
 // Audit 9: concurrent Finanzguru imports must converge across devices.
 test("cloud merge counts each Finanzguru occurrence once across independent stores", () => {
   const { parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
