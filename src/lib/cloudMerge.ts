@@ -25,6 +25,10 @@ function recordTime(value: unknown): number | undefined {
 
 function arrayKey(value: unknown, field: string): string {
   if (field === "tasks" && object(value) && typeof value.sharedId === "string") return value.sharedId;
+  if (field === "txns" && object(value)) {
+    if (typeof value.importKey === "string" && value.importKey) return `import:${value.importKey}`;
+    if (typeof value.id === "string") return `id:${value.id}`;
+  }
   if (object(value) && typeof value.id === "string") return value.id;
   if (field === "weights" && object(value) && typeof value.date === "string") return value.date;
   return JSON.stringify(value);
@@ -43,7 +47,19 @@ function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean,
     const theirs = index(remote);
     const before = index(Array.isArray(base) ? base : []);
     return [...new Set([...theirs.keys(), ...mine.keys()])]
-      .map((key) => merge(mine.get(key), theirs.get(key), before.get(key), hasBase, field))
+      .map((key) => {
+        const a = mine.get(key);
+        const b = theirs.get(key);
+        if (field === "txns" && object(a) && object(b) &&
+            typeof a.id === "string" && typeof b.id === "string" && a.id !== b.id) {
+          // Independent imports share a key. Give the smaller ID local precedence
+          // on ties (including importBatch), even when devices swap sides.
+          const [first, second] = a.id < b.id ? [a, b] : [b, a];
+          const row = merge(first, second, before.get(key), hasBase, field);
+          return object(row) ? { ...row, id: first.id } : row;
+        }
+        return merge(a, b, before.get(key), hasBase, field);
+      })
       .filter((row) => row !== undefined);
   }
   if (object(local) && object(remote)) {

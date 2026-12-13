@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import { pushReady, sendPush } from "@/lib/server/push";
 import { dayNumber, planNotifications } from "@/lib/server/reminders";
-import { DEFAULT_NOTIFICATIONS, type EventItem, type Settings, type Task } from "@/lib/types";
+import { DEFAULT_NOTIFICATIONS, type EventItem, type NotificationSettings, type Task } from "@/lib/types";
 
 /**
  * The scheduled job behind push notifications. Netlify calls this every 2
@@ -31,7 +31,9 @@ interface SubRow {
 
 interface StateRow {
   user_id: string;
-  data: { tasks?: Task[]; events?: EventItem[]; settings?: Settings };
+  tasks?: Task[];
+  events?: EventItem[];
+  notifications?: NotificationSettings;
 }
 
 function admin() {
@@ -43,16 +45,20 @@ function admin() {
 }
 
 /** today's date, clock-minutes, and an absolute wall-clock minute scalar, in a tz */
-function localNow(tz: string): { date: string; minutes: number; scalar: number } {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-GB", {
-      timeZone: tz,
-      year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-    })
-      .formatToParts(new Date())
-      .map((p) => [p.type, p.value]),
-  );
+function localNow(tz: string, userId: string): { date: string; minutes: number; scalar: number } {
+  const formatter = (timeZone: string) => new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+  let clock;
+  try {
+    clock = formatter(tz);
+  } catch {
+    console.warn("[push] invalid timezone, using UTC", userId.slice(0, 8));
+    clock = formatter("UTC");
+  }
+  const parts = Object.fromEntries(clock.formatToParts(new Date()).map((p) => [p.type, p.value]));
   const date = `${parts.year}-${parts.month}-${parts.day}`;
   const minutes = Number(parts.hour) * 60 + Number(parts.minute);
   return { date, minutes, scalar: dayNumber(date) * 1440 + minutes };
@@ -70,34 +76,34 @@ export async function GET(req: NextRequest) {
 
   const sb = admin();
 
-  const { data: subs, error: subErr } = await sb
-    .from("push_subscriptions")
-    .select("endpoint, user_id, p256dh, auth, tz");
-  if (subErr) return NextResponse.json({ error: subErr.message }, { status: 500 });
-  if (!subs?.length) return NextResponse.json({ users: 0, sent: 0 });
-
+  // Read all pages before removing expired endpoints, so offsets stay stable.
   const byUser = new Map<string, SubRow[]>();
-  for (const s of subs as SubRow[]) {
-    byUser.set(s.user_id, [...(byUser.get(s.user_id) ?? []), s]);
+  const pageSize = 1000;
+  for (let from = 0; ; from += pageSize) {
+    const { data: subs, error } = await sb
+      .from("push_subscriptions")
+      .select("endpoint, user_id, p256dh, auth, tz")
+      .order("endpoint")
+      .range(from, from + pageSize - 1);
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (!subs?.length) break;
+    for (const sub of subs) {
+      const devices = byUser.get(sub.user_id);
+      if (devices) devices.push(sub);
+      else byUser.set(sub.user_id, [sub]);
+    }
   }
-
-  const { data: states } = await sb
-    .from("os_state")
-    .select("user_id, data")
-    .in("user_id", [...byUser.keys()]);
-  const stateOf = new Map((states as StateRow[] | null)?.map((s) => [s.user_id, s.data]) ?? []);
+  if (!byUser.size) return NextResponse.json({ users: 0, sent: 0, failed: 0 });
 
   let sent = 0;
+  let failed = 0;
   let writeFailures = 0;
 
-  for (const [userId, devices] of byUser) {
-    const state = stateOf.get(userId);
-    if (!state) continue;
-
-    const prefs = { ...DEFAULT_NOTIFICATIONS, ...(state.settings?.notifications ?? {}) };
-    const tz = devices[0].tz || "Europe/Berlin";
-    const now = localNow(tz);
-
+  async function deliver(state: StateRow, devices: SubRow[]) {
+    const userId = state.user_id;
+    const prefs = { ...DEFAULT_NOTIFICATIONS, ...state.notifications };
+    // devices without a stored zone keep the old default; only a broken zone falls back to UTC
+    const now = localNow(devices[0].tz || "Europe/Berlin", userId);
     const pending = planNotifications(state, prefs, now);
 
     for (const item of pending) {
@@ -114,7 +120,7 @@ export async function GET(req: NextRequest) {
         });
         if (claimErr) {
           console.error("[push] claim failed", claimErr.code);
-          return NextResponse.json({ error: "push ledger unavailable", sent }, { status: 500 });
+          return NextResponse.json({ error: "push ledger unavailable", sent, failed }, { status: 500 });
         }
         if (!claimed) continue;
 
@@ -143,13 +149,38 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  const userIds = [...byUser.keys()];
+  const batchSize = 100;
+  for (let i = 0; i < userIds.length; i += batchSize) {
+    const { data: states, error } = await sb
+      .from("os_state")
+      .select("user_id, tasks:data->tasks, events:data->events, notifications:data->settings->notifications")
+      .in("user_id", userIds.slice(i, i + batchSize))
+      .overrideTypes<StateRow[], { merge: false }>();
+    if (error) {
+      return NextResponse.json({ error: "could not load reminder states", sent, failed }, { status: 500 });
+    }
+
+    for (const state of states ?? []) {
+      const devices = byUser.get(state.user_id);
+      if (!devices) continue;
+      try {
+        const failure = await deliver(state, devices);
+        if (failure) return failure;
+      } catch {
+        failed++;
+        console.error("[push] user processing failed", state.user_id.slice(0, 8));
+      }
+    }
+  }
+
   // Keep claims for the full reminder window (up to one day plus grace).
   // claim_until is only used here for rows left by the previous cron.
   const cutoff = new Date(Date.now() - 3 * 86_400_000).toISOString();
   await sb.from("push_log").delete().or(`sent_at.lt.${cutoff},claim_until.lt.${cutoff}`);
 
   if (writeFailures) {
-    return NextResponse.json({ error: "push records could not be updated", users: byUser.size, sent }, { status: 500 });
+    return NextResponse.json({ error: "push records could not be updated", users: byUser.size, sent, failed }, { status: 500 });
   }
-  return NextResponse.json({ users: byUser.size, sent });
+  return NextResponse.json({ users: byUser.size, sent, failed });
 }

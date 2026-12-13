@@ -2082,8 +2082,10 @@ test("M9: the cron retries a failed device, keeps successes and removes expired 
     from(table) {
       let finish, key;
       return {
-        select: () => table === "push_subscriptions" ? { data: devices } : {
-          in: async () => ({ data: [{ user_id: "u", data: {} }] }),
+        select: () => table === "push_subscriptions" ? {
+          order: () => ({ range: (from, to) => ({ data: devices.slice(from, to + 1) }) }),
+        } : {
+          in: () => ({ overrideTypes: () => ({ data: [{ user_id: "u" }] }) }),
         },
         update(row) { finish = () => ledger.set(key, row); return this; },
         delete() { finish = () => ledger.delete(key); return this; },
@@ -2637,7 +2639,12 @@ test("push dedupe: the schema and upgrade reserve the ledger row without an expi
   assert.match(upgrade, /on conflict \(user_id, key\) do nothing;/);
 });
 
-function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] } = {}) {
+function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], stateError } = {}) {
+  const warnings = [];
+  const errors = [];
+  const ranges = [];
+  const batches = [];
+  const states = new Map();
   let now = Date.parse("2026-12-04T09:00:00Z");
   let updates = 0;
   const deliveries = [];
@@ -2648,19 +2655,45 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
   const devices = endpoints.map((id) => ({
     user_id: "u", endpoint: `https://fcm.googleapis.com/${id}`, tz: "UTC", p256dh: "key", auth: "secret",
   }));
+  const hasUser = (id) => devices.some((device) => device.user_id === id);
   const sb = {
     async rpc(name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) {
       assert.equal(name, "claim_push_delivery");
-      assert.equal(p_user_id, "u");
+      assert.ok(hasUser(p_user_id));
       claims.push(p_delivery_key);
       if (ledger.has(p_notification_key) || ledger.has(p_delivery_key)) return { data: false };
       ledger.set(p_delivery_key, { sent_at: new Date(now).toISOString(), claim_id: p_claim_id });
       return { data: true };
     },
     from(table) {
-      if (table === "push_subscriptions") return { select: async () => ({ data: devices }) };
+      if (table === "push_subscriptions") return {
+        select: () => ({
+          data: devices.slice(0, 1000),
+          order(column) {
+            assert.equal(column, "endpoint");
+            const sorted = [...devices].sort((a, b) => a.endpoint.localeCompare(b.endpoint));
+            return { range(from, to) {
+              ranges.push([from, to]);
+              return { data: sorted.slice(from, to + 1) };
+            } };
+          },
+        }),
+      };
       if (table === "os_state") return {
-        select: () => ({ in: async () => ({ data: [{ user_id: "u", data: state }] }) }),
+        select: (fields) => ({
+          in(column, ids) {
+            assert.equal(column, "user_id");
+            batches.push(ids.length);
+            const rows = ids.map((user_id) => {
+              assert.ok(hasUser(user_id));
+              const data = states.get(user_id) ?? state;
+              if (!fields.includes("->")) return { user_id, data };
+              return { user_id, tasks: data.tasks, events: data.events, notifications: data.settings?.notifications };
+            });
+            const result = stateError ? { error: stateError } : { data: rows };
+            return { ...result, overrideTypes: () => result };
+          },
+        }),
       };
       assert.equal(table, "push_log");
       let key;
@@ -2680,7 +2713,7 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
           return this;
         },
         eq(column, value) {
-          if (column === "user_id") assert.equal(value, "u");
+          if (column === "user_id") assert.ok(hasUser(value));
           if (column === "key") key = value;
           if (column === "claim_id") {
             if (ledger.get(key)?.claim_id === value) return finish();
@@ -2707,14 +2740,14 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
       static now() { return now; }
     },
     URL,
-    console: { error() {} },
+    console: { error: (...args) => errors.push(args), warn: (...args) => warnings.push(args) },
     process: { env: {
       ...supabaseEnv, CRON_SECRET: "secret", SUPABASE_SERVICE_ROLE_KEY: "service",
       NEXT_PUBLIC_VAPID_PUBLIC_KEY: "public", VAPID_PRIVATE_KEY: "private",
     } },
   })("src/app/api/cron/push/route.ts");
   return {
-    deliveries, ledger, claims, task,
+    deliveries, ledger, claims, task, devices, states, warnings, errors, ranges, batches,
     advance: (minutes) => { now += minutes * 60_000; },
     run: async () => {
       const response = await GET(new Request("https://ember.example/api/cron/push", {
@@ -3489,4 +3522,210 @@ test("edits during the Supabase import merge with the first newer cloud snapshot
   assert.equal(f.uploads[0].previous, row.updated_at);
   assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.title).sort(), titles);
   assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+});
+
+// Audit 9: concurrent Finanzguru imports must converge across devices.
+test("cloud merge counts each Finanzguru occurrence once across independent stores", () => {
+  const { parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const table = [
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["02.11.2026", "-9,99", "Premium"],
+  ];
+  function device(importBatch) {
+    const { useEmber } = sourceLoader({}, { window: {} })("src/lib/store.ts");
+    const { rows } = parseImport(table);
+    assert.equal(useEmber.getState().importTxns(rows.map((row) => ({ ...row, importBatch }))), 3);
+    return { txns: useEmber.getState().txns };
+  }
+  const a = device("batch-a");
+  const b = device("batch-b");
+  for (const base of [undefined, { txns: [] }]) {
+    const merged = mergeCloudData(a, b, base);
+    assert.equal(merged.txns.length, 3);
+    assert.equal(merged.txns.filter((row) => row.amount === 3.2).length, 2);
+    assert.deepEqual(merged, mergeCloudData(b, a, base));
+    assert.deepEqual(merged, mergeCloudData(merged, merged, base));
+    assert.deepEqual(merged, mergeCloudData(merged, b, base));
+    for (const [i, row] of merged.txns.entries()) {
+      assert.equal(row.importKey, a.txns[i].importKey);
+      assert.equal(row.id, [a.txns[i].id, b.txns[i].id].sort()[0]);
+    }
+  }
+});
+
+test("cloud merge keeps newer import data, manual IDs and baseline deletions", () => {
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const manual = { id: "fg:a:1", amount: 5 };
+  const old = { id: "a", importKey: "fg:a:1", note: "old", updatedAt: 1 };
+  const fresh = { ...old, id: "b", note: "new", updatedAt: 2 };
+  const a = { txns: [old, manual] };
+  const b = { txns: [fresh, manual] };
+  for (const merged of [mergeCloudData(a, b), mergeCloudData(b, a)]) {
+    assert.deepEqual(structuredClone(merged.txns), [{ ...fresh, id: "a" }, manual]);
+  }
+  const deleted = { txns: [manual] };
+  const extended = { txns: [...a.txns, { ...manual, id: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(deleted, extended, a).txns), extended.txns.slice(1));
+});
+
+// Audit 4: malformed family repeat rules must never hang or spawn another task.
+test("invalid rules stay one-off through inbox import, completion and direct scheduling", async (t) => {
+  const monthly = (fields) => ({ freq: "monthly", interval: 1, monthly: fields });
+  const daily = { freq: "daily", interval: 1 };
+  const invalid = [
+    false, "daily", [], {}, { interval: 1 }, { ...daily, freq: "constructor" },
+    ...[0, -1, 0.5, NaN, Infinity, "2"].map((interval) => ({ ...daily, interval })),
+    ...["2", [7], [-1], [1.5], ["2"], [null]].map((weekdays) => ({ freq: "weekly", interval: 1, weekdays })),
+    monthly({}), monthly({ mode: "other" }), monthly({ mode: "weekday", weekday: 2 }),
+    ...[0, 32, "1"].map((day) => monthly({ mode: "day", day })),
+    ...[0, 5, "1"].map((nth) => monthly({ mode: "weekday", nth, weekday: 2 })),
+    ...[undefined, 7, -1, "2", null, 2.5].map((weekday) => monthly({ mode: "weekday", nth: 1, weekday })),
+    monthly({ mode: "weekday", nth: -1, weekday: 7 }),
+    ...[null, "forever", {}, { kind: "count", count: 0 }, { kind: "count", count: "2" },
+      { kind: "until" }, { kind: "until", date: "2027-02-29" }].map((end) => ({ ...daily, end })),
+  ];
+  const due = "2027-01-01";
+  const inbox = invalid.map((repeat, i) => ({ id: "bad-" + i, title: "Bad", due, recurrence: "daily", repeat }));
+  const valid = monthly({ mode: "weekday", nth: -1, weekday: 5 });
+  inbox.push({ id: "good", title: "Good", due, repeat: valid });
+  const f = syncFixture({ inbox });
+  t.after(f.setup());
+  await f.run(0);
+  const { nextOccurrence, ruleForTask } = sourceLoader()("src/lib/recurrence.ts");
+  assert.equal(f.state.tasks.length, inbox.length);
+  for (const task of f.state.tasks) {
+    if (task.sharedId !== "good") {
+      assert.equal(task.repeat, undefined);
+      assert.equal(task.recurrence, "none");
+    }
+    f.state.updateTask(task.id, { status: "done" });
+  }
+  const pending = f.state.tasks.filter((task) => task.status === "todo");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].due, "2027-02-26");
+  for (const repeat of invalid) {
+    assert.equal(ruleForTask({ repeat }).freq, "none");
+    assert.equal(vm.runInNewContext("nextOccurrence(repeat, due)", { nextOccurrence, repeat, due }, { timeout: 500 }), null);
+  }
+  assert.equal(nextOccurrence(monthly({ mode: "weekday", nth: 4, weekday: 0 }), due).date, "2027-02-28");
+  assert.equal(nextOccurrence({ freq: "weekly", interval: 1, weekdays: [0, 6] }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ ...daily, end: { kind: "until", date: "2028-02-29" } }, "2028-02-28").date, "2028-02-29");
+  // older rules without an interval and long intervals from the picker keep repeating
+  assert.equal(nextOccurrence({ freq: "daily" }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: null }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: 400 }, due).date, "2028-02-05");
+  // numbers older pickers stored are rounded down and capped, not dropped
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1500 } }).interval, 999);
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1.5 } }).interval, 1);
+  assert.equal(JSON.stringify(ruleForTask({ repeat: { ...daily, end: { kind: "count", count: 2.5 } } }).end), '{"kind":"count","count":2}');
+});
+
+test("family RPC guards repeat JSON identically on fresh installs and upgrades", () => {
+  const definition = (file) => readFileSync(file, "utf8")
+    .match(/create or replace function public\.inbox_add_task\([\s\S]*?\$\$;/)[0];
+  const rpc = definition("supabase/schema.sql");
+  assert.equal(definition("supabase/family.sql"), rpc);
+  assert.equal(definition("supabase/upgrades/2026-12-inbox-repeat.sql"), rpc);
+  assert.match(rpc, /jsonb_typeof\(task_repeat\) <> 'object'/);
+  assert.match(rpc, /octet_length\(task_repeat::text\) > 2048/);
+  assert.match(rpc, /coalesce\(task_repeat ->> 'freq', ''\) not in/);
+  assert.match(rpc, /task_repeat := null;\s+task_recurrence := 'none';/);
+});
+
+// Every rule the repeat picker can save must survive sanitizeRepeatRule, so a
+// repeat never disappears silently when the task is saved or reopened.
+test("every rule the repeat picker can save passes sanitizeRepeatRule", () => {
+  const { sanitizeRepeatRule, clampRepeatNumber, repeatRuleComplete, REPEAT_MAX } = sourceLoader()("src/lib/recurrence.ts");
+  const picker = readFileSync(path.join(root, "src/components/tasks/RepeatPicker.tsx"), "utf8");
+  // the picker stores typed numbers only through clampRepeatNumber
+  assert.equal((picker.match(/clampRepeatNumber\(e\.target\.value\)/g) ?? []).length, 2);
+  assert.doesNotMatch(picker, /Number\(e\.target\.value\) \|\| 1/);
+  const freqs = [...picker.matchAll(/\{ value: "(\w+)", en:/g)].map((m) => m[1]);
+  assert.equal(freqs.length, 8);
+  // whatever someone types into "every" / "after … times"
+  const typed = ["", "0", "-3", "1", "1.5", "7", "999", "1000", "1500", "1e9", "abc", "  "];
+  for (const raw of typed) {
+    const n = clampRepeatNumber(raw);
+    assert.ok(Number.isInteger(n) && n >= 1 && n <= REPEAT_MAX, `${JSON.stringify(raw)} -> ${n}`);
+  }
+  const monthly = [undefined, { mode: "day" }, ...[1, 2, 3, 4, -1].flatMap((nth) => [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ mode: "weekday", nth, weekday })))];
+  const weekdays = [undefined, [], [1], [0, 6], [0, 1, 2, 3, 4, 5, 6]];
+  const ends = [undefined, { kind: "forever" }, { kind: "until", date: "" }, { kind: "until", date: "2027-12-31" },
+    ...typed.map((raw) => ({ kind: "count", count: clampRepeatNumber(raw) }))];
+  let checked = 0;
+  for (const freq of freqs) for (const raw of typed) for (const end of ends) {
+    const variants = freq === "weekly" ? weekdays.map((w) => ({ weekdays: w }))
+      : freq === "monthly" ? monthly.map((m) => ({ monthly: m })) : [{}];
+    for (const extra of variants) {
+      const rule = { freq, interval: clampRepeatNumber(raw), end, ...extra };
+      if (freq === "none") continue; // saved as "no repeat", never stored as a rule
+      if (!repeatRuleComplete(rule)) {
+        // "until" without a date: the save buttons stay disabled
+        assert.equal(rule.end.kind, "until");
+        assert.equal(rule.end.date, "");
+        continue;
+      }
+      const clean = sanitizeRepeatRule(rule);
+      assert.ok(clean, JSON.stringify(rule));
+      assert.equal(clean.interval, rule.interval);
+      checked++;
+    }
+  }
+  assert.ok(checked > 1000);
+  // both save paths check the rule and block "until" without a date instead of dropping it
+  for (const file of ["src/app/tasks/page.tsx", "src/app/add/[token]/page.tsx"]) {
+    const source = readFileSync(path.join(root, file), "utf8");
+    assert.match(source, /sanitizeRepeatRule\(repeat\)/, file);
+    assert.match(source, /repeatRuleComplete/, file);
+    assert.doesNotMatch(source, /repeat\.freq === "none" \? (undefined|null) : repeat,/, file);
+  }
+});
+
+// Push cron: isolate bad user data and read all subscriptions and reminder states.
+test("push cron: invalid timezone uses UTC without logging private data", async () => {
+  const cron = pushCronFixture();
+  Object.assign(cron.devices[0], { user_id: "12345678-private", tz: "Invalid/private" });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1, sent: 1, failed: 0 });
+  assert.equal(cron.warnings.length, 1);
+  assert.match(cron.warnings.flat().join(" "), /UTC/);
+  assert.doesNotMatch(JSON.stringify(cron.warnings), /private|googleapis|secret/);
+});
+
+test("push cron: broken tasks and invalid timezone do not block the next user", async () => {
+  const cron = pushCronFixture({ endpoints: ["first", "second"] });
+  Object.assign(cron.devices[0], { user_id: "12345678-private", tz: "Invalid/private" });
+  cron.states.set(cron.devices[0].user_id, { tasks: [null] });
+  assert.deepEqual(await cron.run(), { status: 200, users: 2, sent: 1, failed: 1 });
+  assert.equal(cron.errors.length, 1);
+  assert.doesNotMatch(JSON.stringify(cron.errors), /private|googleapis|secret/);
+  assert.deepEqual(cron.deliveries, [cron.devices[1].endpoint]);
+});
+
+test("push cron: os_state query errors fail the run", async () => {
+  const cron = pushCronFixture({ stateError: { message: "state unavailable" } });
+  const result = await cron.run();
+  assert.equal(result.status, 500);
+  assert.ok(result.error);
+  assert.equal(cron.deliveries.length, 0);
+});
+
+test("push cron: reads past 1000 subscriptions and batches state queries", async () => {
+  const cron = pushCronFixture({ endpoints: Array.from({ length: 1001 }, (_, i) => String(i)) });
+  cron.devices.forEach((device, i) => { device.user_id = `user-${i}`; });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1001, sent: 1001, failed: 0 });
+  assert.deepEqual(cron.ranges, [[0, 999], [1000, 1999], [2000, 2999]]);
+  assert.deepEqual(cron.batches, [...Array(10).fill(100), 1]);
+  assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint).sort());
+});
+
+test("push cron: a device without a stored zone still uses Europe/Berlin", async () => {
+  const cron = pushCronFixture();
+  cron.devices[0].tz = "";
+  const result = await cron.run();
+  assert.equal(result.status, 200);
+  assert.equal(result.failed, 0);
+  assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
 });
