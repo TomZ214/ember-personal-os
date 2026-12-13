@@ -76,15 +76,17 @@ export async function GET(req: NextRequest) {
 
   const sb = admin();
 
-  // Read all pages before removing expired endpoints, so offsets stay stable.
   const byUser = new Map<string, SubRow[]>();
   const pageSize = 1000;
-  for (let from = 0; ; from += pageSize) {
-    const { data: subs, error } = await sb
+  let lastEndpoint: string | undefined;
+  for (;;) {
+    // keyset pagination: rows added or removed during the run cannot shift later pages
+    const ordered = sb
       .from("push_subscriptions")
       .select("endpoint, user_id, p256dh, auth, tz")
-      .order("endpoint")
-      .range(from, from + pageSize - 1);
+      .order("endpoint");
+    const page = lastEndpoint === undefined ? ordered : ordered.gt("endpoint", lastEndpoint);
+    const { data: subs, error } = await page.limit(pageSize);
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     if (!subs?.length) break;
     for (const sub of subs) {
@@ -92,11 +94,13 @@ export async function GET(req: NextRequest) {
       if (devices) devices.push(sub);
       else byUser.set(sub.user_id, [sub]);
     }
+    if (subs.length < pageSize) break;
+    lastEndpoint = subs[subs.length - 1].endpoint;
   }
   if (!byUser.size) return NextResponse.json({ users: 0, sent: 0, failed: 0 });
 
   let sent = 0;
-  let failed = 0;
+  const failedIds: string[] = [];
   let writeFailures = 0;
 
   async function deliver(state: StateRow, devices: SubRow[]) {
@@ -120,7 +124,7 @@ export async function GET(req: NextRequest) {
         });
         if (claimErr) {
           console.error("[push] claim failed", claimErr.code);
-          return NextResponse.json({ error: "push ledger unavailable", sent, failed }, { status: 500 });
+          return NextResponse.json({ error: "push ledger unavailable", sent, failed: failedIds.length }, { status: 500 });
         }
         if (!claimed) continue;
 
@@ -158,7 +162,7 @@ export async function GET(req: NextRequest) {
       .in("user_id", userIds.slice(i, i + batchSize))
       .overrideTypes<StateRow[], { merge: false }>();
     if (error) {
-      return NextResponse.json({ error: "could not load reminder states", sent, failed }, { status: 500 });
+      return NextResponse.json({ error: "could not load reminder states", sent, failed: failedIds.length }, { status: 500 });
     }
 
     for (const state of states ?? []) {
@@ -168,11 +172,13 @@ export async function GET(req: NextRequest) {
         const failure = await deliver(state, devices);
         if (failure) return failure;
       } catch {
-        failed++;
-        console.error("[push] user processing failed", state.user_id.slice(0, 8));
+        failedIds.push(state.user_id.slice(0, 8));
       }
     }
   }
+
+  const failed = failedIds.length;
+  if (failed) console.error("[push] user processing failed", failed, failedIds.join(", "));
 
   // Keep claims for the full reminder window (up to one day plus grace).
   // claim_until is only used here for rows left by the previous cron.
