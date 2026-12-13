@@ -39,6 +39,7 @@ interface CloudStatus {
     previousAccountId: string | null;
     accountId: string;
     hasCloudData: boolean;
+    canMerge: boolean;
   } | null;
 }
 
@@ -53,11 +54,13 @@ export const useCloudStatus = create<CloudStatus>(() => ({
   accountChoice: null,
 }));
 
+type AccountDecision = "keep" | "merge" | "fresh";
+
 const set = useCloudStatus.setState;
 let active: {
   uid: string;
   sync: () => Promise<void>;
-  choose: (keepLocal: boolean) => Promise<void>;
+  choose: (decision: AccountDecision) => Promise<void>;
 } | null = null;
 
 /* ---------------- actions ---------------- */
@@ -98,11 +101,15 @@ export async function cloudSyncNow(): Promise<void> {
 }
 
 export async function keepLocalData(): Promise<void> {
-  await active?.choose(true);
+  await active?.choose("keep");
+}
+
+export async function mergeLocalData(): Promise<void> {
+  await active?.choose("merge");
 }
 
 export async function startFresh(): Promise<void> {
-  await active?.choose(false);
+  await active?.choose("fresh");
 }
 
 const INBOX_PRIORITIES = ["low", "medium", "high", "urgent"] as const;
@@ -347,7 +354,14 @@ function startEngine(): () => void {
       return running;
     }
 
-    async function initialize(choice?: boolean) {
+    function askAccount(previousAccountId: string | null, hasCloudData: boolean) {
+      set({ accountChoice: {
+        kind: "foreign-local-data", previousAccountId, accountId: uid, hasCloudData,
+        canMerge: previousAccountId === null && hasCloudData,
+      } });
+    }
+
+    async function initialize(choice?: AccountDecision) {
       if (choosing || !isCurrent()) return;
       choosing = true;
       try {
@@ -355,28 +369,32 @@ function startEngine(): () => void {
         if (!isCurrent()) return;
         const remote = newest && (!pulled || Date.parse(newest.updated_at) > Date.parse(pulled.updated_at))
           ? newest : pulled;
-        // Devices synced before the account marker existed: a last-sync stamp
-        // means this device synced with some account. It counts as this
-        // account's data only when this account has a cloud row that is not
-        // older than that sync — a cloud row only moves forward, so an older
-        // one belongs to a different account (an expired session followed by
-        // another sign-in). Everything else goes through the account question.
+        // Silently retain legacy data only with no pending edits and a cloud
+        // row at least as recent as the last sync. Otherwise ask before using
+        // local data. A clean snapshot can still be replaced by the cloud.
         const legacySync = localStorage.getItem(LAST_SYNC_KEY);
-        if (localStorage.getItem(SYNC_OWNER_KEY) === null && legacySync !== null && remote &&
+        let owner = localStorage.getItem(SYNC_OWNER_KEY);
+        if (choice === undefined && owner === null && !dirty() && legacySync !== null && remote &&
           Date.parse(remote.updated_at) >= Date.parse(legacySync)) {
           localStorage.setItem(SYNC_OWNER_KEY, uid);
+          owner = uid;
         }
-        const owner = localStorage.getItem(SYNC_OWNER_KEY);
         const different = owner !== uid;
-        const foreignData = owner !== null || hasLocalCloudData();
-        if (different && foreignData &&
-          ((choice === undefined && (!remote || dirty())) || (remote && choice === true))) {
-          set({ accountChoice: { kind: "foreign-local-data", previousAccountId: owner, accountId: uid, hasCloudData: !!remote } });
+        // Recheck ownership and the cloud row after the asynchronous pull.
+        if (choice === "merge" && (owner !== null || !remote)) {
+          askAccount(owner, !!remote);
+          return;
+        }
+        if (different && (
+          (choice === undefined && (dirty() || (!remote && (owner !== null || hasLocalCloudData())))) ||
+          (choice === "keep" && remote)
+        )) {
+          askAccount(owner, !!remote);
           return;
         }
         let adoptedAt: string | null = null;
         if (different) {
-          if (choice === true && !remote) {
+          if (choice === "keep" && !remote) {
             // Claim the empty cloud row before relabeling local data. If another
             // device filled it first, the foreign snapshot must stay separate.
             const version = revision;
@@ -384,7 +402,7 @@ function startEngine(): () => void {
             adoptedAt = await pushCloud(uid, snapshot, null, isCurrent, owner);
             if (!isCurrent() || localStorage.getItem(SYNC_OWNER_KEY) !== owner) return;
             if (!adoptedAt) {
-              set({ accountChoice: { kind: "foreign-local-data", previousAccountId: owner, accountId: uid, hasCloudData: true } });
+              askAccount(owner, true);
               return;
             }
             baseline = snapshot;
@@ -392,13 +410,13 @@ function startEngine(): () => void {
               revision = 0;
               localStorage.removeItem(SYNC_DIRTY_KEY);
             }
-          } else if (remote || choice === false) {
+          } else if (choice !== "merge" && (remote || choice === "fresh")) {
             // An interrupted replacement must not leave the new data labeled as the old account.
             localStorage.removeItem(SYNC_OWNER_KEY);
             replaceSnapshot({ ...emptyCloudData(), ...remote?.data });
           }
           // Inbox rows belong to their recipient. Retained tasks still deduplicate by sharedId.
-          if (owner !== null || remote || choice === false) {
+          if (owner !== null || remote || choice === "fresh") {
             useEmber.setState({ importedInboxIds: {} });
           }
           localStorage.removeItem(LAST_SYNC_KEY);
@@ -406,6 +424,11 @@ function startEngine(): () => void {
           if (adoptedAt) {
             setLastSync(adoptedAt);
             if (newest) receive(newest);
+          } else if (choice === "merge" && remote) {
+            // The legacy timestamp belongs to an unknown account. Always
+            // reconcile against this row, using the existing local baseline.
+            revision++;
+            receive(remote);
           } else if (remote) {
             setLastSync(remote.updated_at);
           }
@@ -417,10 +440,10 @@ function startEngine(): () => void {
 
         ready = true;
         set({ accountChoice: null, error: null });
-        if (!remote && !adoptedAt) {
+        if (choice === "merge" || (!remote && !adoptedAt)) {
           // Even an empty account must retry its first upload after a conflict.
-          revision++;
-          running = upload(null);
+          if (!remote) revision++;
+          running = upload(remote);
           try { await running; } finally { running = null; }
         }
         if (canSync()) {
@@ -438,9 +461,12 @@ function startEngine(): () => void {
     const session = {
       uid,
       sync: () => sync(true),
-      choose: async (keepLocal: boolean) => {
+      choose: async (decision: AccountDecision) => {
         const choice = useCloudStatus.getState().accountChoice;
-        if (choice?.accountId === uid && !(keepLocal && choice.hasCloudData)) await initialize(keepLocal);
+        if (choice?.accountId !== uid) return;
+        if (decision === "keep" && choice.hasCloudData) return;
+        if (decision === "merge" && !choice.canMerge) return;
+        await initialize(decision);
       },
     };
     active = session;
