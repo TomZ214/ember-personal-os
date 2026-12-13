@@ -183,23 +183,10 @@ export function CloudSyncEngine() {
     }, 0);
     if (!configured) return () => clearTimeout(boot);
 
-    // the client library is loaded on demand (see supabase()); if this effect
-    // is torn down before it arrives — Strict Mode does exactly that — the
-    // engine never starts
-    let cancelled = false;
-    let teardown: (() => void) | null = null;
-    void supabase()
-      .then((sb) => {
-        if (sb && !cancelled) teardown = startEngine(sb);
-      })
-      .catch((e) => {
-        if (!cancelled) set({ authLoading: false, error: e instanceof Error ? e.message : String(e) });
-      });
-
+    const teardown = startEngine();
     return () => {
-      cancelled = true;
       clearTimeout(boot);
-      teardown?.();
+      teardown();
     };
   }, []);
 
@@ -207,7 +194,7 @@ export function CloudSyncEngine() {
 }
 
 /** Subscribe to auth, realtime and local changes. */
-function startEngine(sb: SupabaseClient): () => void {
+function startEngine(): () => void {
   let stopSession: (() => void) | undefined;
   let scheduleUpload: (() => void) | undefined;
   let disposed = false;
@@ -240,7 +227,7 @@ function startEngine(sb: SupabaseClient): () => void {
     }
   }
 
-  function startSync(uid: string) {
+  function startSync(sb: SupabaseClient, uid: string) {
     if (disposed || active?.uid === uid) return;
     stopSession?.();
     set({ accountChoice: null, lastSync: null, syncing: false, error: null });
@@ -347,12 +334,14 @@ function startEngine(sb: SupabaseClient): () => void {
         const remote = newest && (!pulled || Date.parse(newest.updated_at) > Date.parse(pulled.updated_at))
           ? newest : pulled;
         // Devices synced before the account marker existed: a last-sync stamp
-        // means this device synced with an account that is signed in now
-        // (sign-out used to clear it). It counts as this account's data only
-        // when this account has a cloud row to have synced with; an expired
-        // session followed by a different, empty account goes through the
-        // account question instead.
-        if (localStorage.getItem(SYNC_OWNER_KEY) === null && localStorage.getItem(LAST_SYNC_KEY) !== null && remote) {
+        // means this device synced with some account. It counts as this
+        // account's data only when this account has a cloud row that is not
+        // older than that sync — a cloud row only moves forward, so an older
+        // one belongs to a different account (an expired session followed by
+        // another sign-in). Everything else goes through the account question.
+        const legacySync = localStorage.getItem(LAST_SYNC_KEY);
+        if (localStorage.getItem(SYNC_OWNER_KEY) === null && legacySync !== null && remote &&
+          Date.parse(remote.updated_at) >= Date.parse(legacySync)) {
           localStorage.setItem(SYNC_OWNER_KEY, uid);
         }
         const owner = localStorage.getItem(SYNC_OWNER_KEY);
@@ -474,30 +463,46 @@ function startEngine(sb: SupabaseClient): () => void {
     void initialize();
   }
 
-  const updateSession = (s: Awaited<ReturnType<typeof sb.auth.getSession>>["data"]["session"]) => {
-    if (disposed) return;
-    set({ authLoading: false, signedIn: !!s, email: s?.user.email ?? null });
-    if (s) startSync(s.user.id);
-    else {
-      stopSession?.();
-      set({ accountChoice: null, lastSync: null, syncing: false });
-    }
-  };
+  function connect(sb: SupabaseClient) {
+    const updateSession = (s: Awaited<ReturnType<typeof sb.auth.getSession>>["data"]["session"]) => {
+      if (disposed) return;
+      set({ authLoading: false, signedIn: !!s, email: s?.user.email ?? null });
+      if (s) startSync(sb, s.user.id);
+      else {
+        stopSession?.();
+        set({ accountChoice: null, lastSync: null, syncing: false });
+      }
+    };
 
-  let authChanged = false;
-  const init = setTimeout(async () => {
-    const { data } = await sb.auth.getSession();
-    if (!authChanged) updateSession(data.session);
-  }, 0);
-  const { data: authSub } = sb.auth.onAuthStateChange((_evt, s) => {
-    authChanged = true;
-    updateSession(s);
-  });
+    let authChanged = false;
+    const init = setTimeout(async () => {
+      const { data } = await sb.auth.getSession();
+      if (!authChanged) updateSession(data.session);
+    }, 0);
+    const { data: authSub } = sb.auth.onAuthStateChange((_evt, s) => {
+      authChanged = true;
+      updateSession(s);
+    });
+
+    return () => {
+      clearTimeout(init);
+      authSub.subscription.unsubscribe();
+    };
+  }
+
+  // Observe edits throughout the import, even before auth can start.
+  let disconnect: (() => void) | undefined;
+  void supabase()
+    .then((sb) => {
+      if (sb && !disposed) disconnect = connect(sb);
+    })
+    .catch((e) => {
+      if (!disposed) set({ authLoading: false, error: e instanceof Error ? e.message : String(e) });
+    });
 
   return () => {
     disposed = true;
-    clearTimeout(init);
-    authSub.subscription.unsubscribe();
+    disconnect?.();
     stopSession?.();
     unsubStore();
     unsubVault();
