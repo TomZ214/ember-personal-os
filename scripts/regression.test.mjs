@@ -3562,11 +3562,11 @@ test("cloud merge counts each Finanzguru occurrence once across independent stor
 test("cloud merge keeps newer import data, manual IDs and baseline deletions", () => {
   const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
   const manual = { id: "fg:a:1", amount: 5 };
-  const old = { id: "a", importKey: "fg:a:1", note: "old", updatedAt: 1 };
-  const fresh = { ...old, id: "b", note: "new", updatedAt: 2 };
+  const old = { id: "a", importKey: "fg:a:1", note: "old" };
+  const fresh = { ...old, id: "b", note: "new" };
   const a = { txns: [old, manual] };
   const b = { txns: [fresh, manual] };
-  for (const merged of [mergeCloudData(a, b), mergeCloudData(b, a)]) {
+  for (const merged of [mergeCloudData(a, b, a), mergeCloudData(b, a, a)]) {
     assert.deepEqual(structuredClone(merged.txns), [{ ...fresh, id: "a" }, manual]);
   }
   const deleted = { txns: [manual] };
@@ -3756,6 +3756,115 @@ test("push cron: a device without a stored zone still uses Europe/Berlin", async
   assert.equal(result.failed, 0);
   assert.deepEqual(cron.deliveries, [cron.devices[0].endpoint]);
   assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
+});
+
+// Legacy imports can already be duplicated on both sides of a completed sync.
+test("identical Finanzguru snapshots are repaired on load and uploaded once at the same sync timestamp", async (t) => {
+  const localStorage = storage();
+  const winner = { id: "a", importKey: "fg:coffee:1", importBatch: "first", amount: 3.2 };
+  const txns = [{ ...winner, id: "z", importBatch: "second" }, winner, { ...winner, id: "m" }];
+  localStorage.setItem("ember-os", JSON.stringify({ version: 3, state: { txns } }));
+  const f = syncFixture({ family: false, localStorage });
+  const row = remoteRow({ ...f.cloud.collectCloudData(), txns });
+  f.setRemote("user", row);
+  localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "user");
+  localStorage.setItem(f.cloud.LAST_SYNC_KEY, row.updated_at);
+  assert.deepEqual(structuredClone(f.state.txns), [winner], "offline hydration");
+  assert.deepEqual(JSON.parse(localStorage.getItem("ember-os")).state.txns, [winner]);
+
+  const stop = f.setup();
+  await f.run(0);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  await f.run(2500);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].previous, row.updated_at);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  stop();
+
+  // Force a fresh pull of the actual uploaded row, without a timestamp shortcut.
+  localStorage.removeItem(f.cloud.LAST_SYNC_KEY);
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  assert.equal(f.uploads.length, 1);
+});
+
+test("clean devices repair duplicate imports on account adoption and realtime pulls", async (t) => {
+  const f = syncFixture({ family: false });
+  const winner = { id: "a", importKey: "fg:coffee:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [winner, { ...winner, id: "z" }] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+
+  f.emitRemote("user", remoteRow(data, "2026-11-02T12:02:00Z"));
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  await f.run(2500);
+  assert.equal(f.uploads.length, 2);
+  assert.deepEqual(structuredClone(f.uploads[1].data.txns), [winner]);
+});
+
+test("import cleanup preserves genuine repeated rows and manual transactions and is idempotent", () => {
+  const load = sourceLoader();
+  const { parseImport } = load("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData, cleanCloudImports } = load("src/lib/cloudMerge.ts");
+  const { rows } = parseImport([
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+  ]);
+  const first = { ...rows[0], id: "a" };
+  const second = { ...rows[1], id: "b" };
+  assert.notEqual(first.importKey, second.importKey);
+  const manual = { id: first.importKey, amount: 3.2, note: "Café" };
+  const expected = [first, manual, second, { ...manual, id: "manual-2" }];
+  const data = { txns: [...expected, { ...first, id: "z", note: "duplicate" }] };
+  const merged = mergeCloudData(data, structuredClone(data), data);
+  assert.deepEqual(structuredClone(merged.txns), expected);
+  assert.equal(cleanCloudImports(merged), merged);
+  assert.equal(data.txns.length, 5);
+  const other = { txns: [{ ...first, id: "m", note: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(data, other).txns), expected);
+});
+
+// Imported transaction repairs preserve annotations and stay silent in realtime.
+test("import duplicates fill empty category and note locally and across devices", () => {
+  const load = sourceLoader();
+  const { dedupeImportedTxns } = load("src/lib/finance/dedupe.ts");
+  const { mergeCloudData } = load("src/lib/cloudMerge.ts");
+  const a = { id: "a", importKey: "fg:c:1", kind: "expense", amount: 3, date: "2026-11-01", category: "", note: " " };
+  const b = { ...a, id: "b", amount: 4, category: "Dining", note: "Coffee" };
+  const expected = [{ ...a, category: b.category, note: b.note }];
+  for (const [first, second] of [[a, b], [b, a]]) {
+    const rows = dedupeImportedTxns([first, second]);
+    assert.deepEqual(structuredClone(rows), expected);
+    assert.equal(dedupeImportedTxns(rows), rows);
+    const merged = mergeCloudData({ txns: [first] }, { txns: [second] });
+    assert.deepEqual(structuredClone(merged.txns), expected);
+    const third = { ...b, id: "z", note: "Other" };
+    assert.deepEqual(structuredClone(dedupeImportedTxns([third, first, second])), expected);
+  }
+});
+
+test("realtime import repair uploads silently but announces real changes", async (t) => {
+  const toasts = [];
+  const f = syncFixture({ family: false, toast: (message) => toasts.push(message) });
+  const txn = { id: "a", importKey: "fg:c:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [txn] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  const duplicate = { ...data, txns: [txn, { ...txn, id: "z" }] };
+  f.emitRemote("user", remoteRow(duplicate, "2026-11-02T12:02:00Z"));
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [txn]);
+  assert.deepEqual(toasts, []);
+  f.emitRemote("user", remoteRow({ ...duplicate, tasks: [{ id: "new", title: "New" }] }, "2026-11-02T12:03:00Z"));
+  assert.deepEqual(toasts, ["Synced from another device"]);
 });
 
 // Push cron failure reporting on early exit
