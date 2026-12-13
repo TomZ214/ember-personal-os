@@ -64,6 +64,10 @@ function localNow(tz: string, userId: string): { date: string; minutes: number; 
   return { date, minutes, scalar: dayNumber(date) * 1440 + minutes };
 }
 
+function logFailures(failedIds: string[]) {
+  if (failedIds.length) console.error("[push] user processing failed", failedIds.length, failedIds.join(", "));
+}
+
 export async function GET(req: NextRequest) {
   const secret = process.env.CRON_SECRET;
   const given = req.headers.get("authorization")?.replace("Bearer ", "") ?? req.nextUrl.searchParams.get("key");
@@ -162,6 +166,7 @@ export async function GET(req: NextRequest) {
       .in("user_id", userIds.slice(i, i + batchSize))
       .overrideTypes<StateRow[], { merge: false }>();
     if (error) {
+      logFailures(failedIds);
       return NextResponse.json({ error: "could not load reminder states", sent, failed: failedIds.length }, { status: 500 });
     }
 
@@ -170,7 +175,10 @@ export async function GET(req: NextRequest) {
       if (!devices) continue;
       try {
         const failure = await deliver(state, devices);
-        if (failure) return failure;
+        if (failure) {
+          logFailures(failedIds);
+          return failure;
+        }
       } catch {
         failedIds.push(state.user_id.slice(0, 8));
       }
@@ -178,7 +186,7 @@ export async function GET(req: NextRequest) {
   }
 
   const failed = failedIds.length;
-  if (failed) console.error("[push] user processing failed", failed, failedIds.join(", "));
+  logFailures(failedIds);
 
   // Keep claims for the full reminder window (up to one day plus grace).
   // claim_until is only used here for rows left by the previous cron.

@@ -2062,6 +2062,20 @@ test("M8: only undefined event reminders default to 30 minutes", () => {
   assert.deepEqual(keys(600), [`evtrem-legacy-${date}`, `evtrem-at-start-${date}`]);
 });
 
+function subscriptionPage(devices) {
+  let after;
+  return {
+    gt(column, value) {
+      assert.equal(column, "endpoint");
+      after = value;
+      return this;
+    },
+    limit(size) {
+      return { data: devices.filter((d) => after === undefined || d.endpoint > after).slice(0, size) };
+    },
+  };
+}
+
 test("M9: the cron retries a failed device, keeps successes and removes expired subscriptions", async () => {
   let devices = ["ok"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" }));
   const sent = [];
@@ -2083,7 +2097,7 @@ test("M9: the cron retries a failed device, keeps successes and removes expired 
       let finish, key;
       return {
         select: () => table === "push_subscriptions" ? {
-          order: () => ({ limit: (size) => ({ data: devices.slice(0, size) }) }),
+          order: () => subscriptionPage(devices),
         } : {
           in: () => ({ overrideTypes: () => ({ data: [{ user_id: "u" }] }) }),
         },
@@ -2639,7 +2653,7 @@ test("push dedupe: the schema and upgrade reserve the ledger row without an expi
   assert.match(upgrade, /on conflict \(user_id, key\) do nothing;/);
 });
 
-function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], stateError, beforePage } = {}) {
+function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], claimError, stateError, beforePage } = {}) {
   const warnings = [];
   const errors = [];
   const pages = [];
@@ -2662,6 +2676,7 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"],
       assert.equal(name, "claim_push_delivery");
       assert.ok(hasUser(p_user_id));
       claims.push(p_delivery_key);
+      if (claimError) return { error: claimError };
       if (ledger.has(p_notification_key) || ledger.has(p_delivery_key)) return { data: false };
       ledger.set(p_delivery_key, { sent_at: new Date(now).toISOString(), claim_id: p_claim_id });
       return { data: true };
@@ -3642,4 +3657,23 @@ test("push cron: a device without a stored zone still uses Europe/Berlin", async
   assert.equal(result.failed, 0);
   assert.deepEqual(cron.deliveries, [cron.devices[0].endpoint]);
   assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
+});
+
+// Push cron failure reporting on early exit
+test("push cron: logs prior user failures once when the ledger becomes unavailable", async () => {
+  const cron = pushCronFixture({ endpoints: ["first", "second"], claimError: { code: "offline" } });
+  cron.devices[0].user_id = "12345678-private";
+  cron.states.set(cron.devices[0].user_id, { tasks: [null] });
+
+  assert.deepEqual(await cron.run(), { status: 500, error: "push ledger unavailable", sent: 0, failed: 1 });
+  assert.deepEqual(cron.errors, [
+    ["[push] claim failed", "offline"],
+    ["[push] user processing failed", 1, "12345678"],
+  ]);
+});
+
+// M9 subscription pagination
+test("M9: the subscription mock excludes the cursor before applying the limit", () => {
+  const devices = ["a", "b", "c", "d"].map((endpoint) => ({ endpoint }));
+  assert.deepEqual(subscriptionPage(devices).gt("endpoint", "b").limit(1).data, [devices[2]]);
 });
