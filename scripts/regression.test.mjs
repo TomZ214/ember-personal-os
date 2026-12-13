@@ -2062,6 +2062,20 @@ test("M8: only undefined event reminders default to 30 minutes", () => {
   assert.deepEqual(keys(600), [`evtrem-legacy-${date}`, `evtrem-at-start-${date}`]);
 });
 
+function subscriptionPage(devices) {
+  let after;
+  return {
+    gt(column, value) {
+      assert.equal(column, "endpoint");
+      after = value;
+      return this;
+    },
+    limit(size) {
+      return { data: devices.filter((d) => after === undefined || d.endpoint > after).slice(0, size) };
+    },
+  };
+}
+
 test("M9: the cron retries a failed device, keeps successes and removes expired subscriptions", async () => {
   let devices = ["ok"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" }));
   const sent = [];
@@ -2083,7 +2097,7 @@ test("M9: the cron retries a failed device, keeps successes and removes expired 
       let finish, key;
       return {
         select: () => table === "push_subscriptions" ? {
-          order: () => ({ range: (from, to) => ({ data: devices.slice(from, to + 1) }) }),
+          order: () => subscriptionPage(devices),
         } : {
           in: () => ({ overrideTypes: () => ({ data: [{ user_id: "u" }] }) }),
         },
@@ -2639,10 +2653,10 @@ test("push dedupe: the schema and upgrade reserve the ledger row without an expi
   assert.match(upgrade, /on conflict \(user_id, key\) do nothing;/);
 });
 
-function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], stateError } = {}) {
+function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], claimError, stateError, beforePage } = {}) {
   const warnings = [];
   const errors = [];
-  const ranges = [];
+  const pages = [];
   const batches = [];
   const states = new Map();
   let now = Date.parse("2026-12-04T09:00:00Z");
@@ -2655,12 +2669,14 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"],
   const devices = endpoints.map((id) => ({
     user_id: "u", endpoint: `https://fcm.googleapis.com/${id}`, tz: "UTC", p256dh: "key", auth: "secret",
   }));
+  const subscriptions = [...devices];
   const hasUser = (id) => devices.some((device) => device.user_id === id);
   const sb = {
     async rpc(name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) {
       assert.equal(name, "claim_push_delivery");
       assert.ok(hasUser(p_user_id));
       claims.push(p_delivery_key);
+      if (claimError) return { error: claimError };
       if (ledger.has(p_notification_key) || ledger.has(p_delivery_key)) return { data: false };
       ledger.set(p_delivery_key, { sent_at: new Date(now).toISOString(), claim_id: p_claim_id });
       return { data: true };
@@ -2668,14 +2684,26 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"],
     from(table) {
       if (table === "push_subscriptions") return {
         select: () => ({
-          data: devices.slice(0, 1000),
           order(column) {
             assert.equal(column, "endpoint");
-            const sorted = [...devices].sort((a, b) => a.endpoint.localeCompare(b.endpoint));
-            return { range(from, to) {
-              ranges.push([from, to]);
-              return { data: sorted.slice(from, to + 1) };
-            } };
+            let after;
+            return {
+              gt(field, value) {
+                assert.equal(field, "endpoint");
+                after = value;
+                return this;
+              },
+              limit(size) {
+                assert.equal(size, 1000);
+                beforePage?.(pages.length, subscriptions);
+                pages.push(after);
+                const data = subscriptions
+                  .filter((d) => after === undefined || d.endpoint.localeCompare(after) > 0)
+                  .sort((a, b) => a.endpoint.localeCompare(b.endpoint))
+                  .slice(0, size);
+                return { data };
+              },
+            };
           },
         }),
       };
@@ -2747,7 +2775,7 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"],
     } },
   })("src/app/api/cron/push/route.ts");
   return {
-    deliveries, ledger, claims, task, devices, states, warnings, errors, ranges, batches,
+    deliveries, ledger, claims, task, devices, states, warnings, errors, pages, batches,
     advance: (minutes) => { now += minutes * 60_000; },
     run: async () => {
       const response = await GET(new Request("https://ember.example/api/cron/push", {
@@ -3447,6 +3475,58 @@ test("family inbox reports the confirmed batch when a later receipt is missing",
   assert.deepEqual(toasts, ["200 neue Aufgaben von der Familie"]);
 });
 
+// Audit 12: IndexedDB transaction aborts and connection lifetime.
+function idbFixture(event) {
+  const connections = [];
+  const indexedDB = {
+    open(name) {
+      const db = {
+        name,
+        close() { this.closed = true; },
+        transaction() {
+          const store = { put() {}, delete() {}, get: () => ({}), getAll: () => ({}) };
+          const tx = { objectStore: () => store, error: null };
+          queueMicrotask(() => tx[event]?.());
+          return tx;
+        },
+      };
+      connections.push(db);
+      const request = { result: db };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  };
+  const load = sourceLoader({}, { indexedDB, DOMException });
+  return { connections, files: load("src/lib/idb.ts"), media: load("src/lib/vaultMedia.ts") };
+}
+
+test("IndexedDB abort alone rejects all blob and media operations", async () => {
+  const { files, media } = idbFixture("onabort");
+  const operations = [
+    files.putBlob("a", new Blob()), files.getBlob("a"), files.deleteBlob("a"),
+    media.putMedia({ id: "b" }, new ArrayBuffer(0)), media.listMedia(),
+    media.getCipher("b"), media.deleteMedia("b"),
+  ];
+  await Promise.race([
+    Promise.all(operations.map((operation) => assert.rejects(operation, { name: "AbortError" }))),
+    new Promise((_, reject) => setImmediate(() => reject(new Error("Pending after abort")))),
+  ]);
+});
+
+test("IndexedDB reuses each connection until versionchange or close", async () => {
+  const { files, media, connections } = idbFixture("oncomplete");
+  await files.putBlob("a", new Blob());
+  await files.deleteBlob("a");
+  await media.putMedia({ id: "b" }, new ArrayBuffer(0));
+  await media.deleteMedia("b");
+  assert.deepEqual(connections.map((db) => db.name), ["ember-files", "ember-vault-media"]);
+  connections[0].onversionchange();
+  assert.equal(connections[0].closed, true);
+  connections[1].onclose();
+  await Promise.all([files.deleteBlob("a"), files.deleteBlob("b"), media.deleteMedia("b")]);
+  assert.equal(connections.length, 4);
+});
+
 // Audit 9: concurrent Finanzguru imports must converge across devices.
 test("cloud merge counts each Finanzguru occurrence once across independent stores", () => {
   const { parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
@@ -3639,17 +3719,42 @@ test("push cron: reads past 1000 subscriptions and batches state queries", async
   const cron = pushCronFixture({ endpoints: Array.from({ length: 1001 }, (_, i) => String(i)) });
   cron.devices.forEach((device, i) => { device.user_id = `user-${i}`; });
   assert.deepEqual(await cron.run(), { status: 200, users: 1001, sent: 1001, failed: 0 });
-  assert.deepEqual(cron.ranges, [[0, 999], [1000, 1999], [2000, 2999]]);
+  assert.deepEqual(cron.pages, [undefined, cron.devices.map((d) => d.endpoint).sort()[999]]);
   assert.deepEqual(cron.batches, [...Array(10).fill(100), 1]);
   assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint).sort());
 });
 
+test("push cron: deleting an earlier subscription between pages skips no device", async () => {
+  const cron = pushCronFixture({
+    endpoints: Array.from({ length: 2001 }, (_, i) => String(i).padStart(4, "0")),
+    beforePage(index, subscriptions) {
+      if (index === 1) subscriptions.shift();
+    },
+  });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1, sent: 2001, failed: 0 });
+  assert.deepEqual(cron.pages, [undefined, cron.devices[999].endpoint, cron.devices[1999].endpoint]);
+  assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint));
+});
+
+test("push cron: logs only the failure count and truncated IDs once across batches", async () => {
+  const cron = pushCronFixture({ endpoints: Array.from({ length: 101 }, (_, i) => String(i).padStart(3, "0")) });
+  cron.devices.forEach((device, i) => { device.user_id = String(i).padStart(8, "0") + "-private"; });
+  for (const i of [0, 100]) {
+    cron.states.set(cron.devices[i].user_id, { tasks: [{ title: "private content" }, null] });
+  }
+  assert.deepEqual(await cron.run(), { status: 200, users: 101, sent: 99, failed: 2 });
+  assert.deepEqual(cron.errors, [["[push] user processing failed", 2, "00000000, 00000100"]]);
+});
+
 test("push cron: a device without a stored zone still uses Europe/Berlin", async () => {
   const cron = pushCronFixture();
+  cron.advance(14 * 60 + 30); // Dec 4, 23:30 UTC = Dec 5, 00:30 in Berlin
+  Object.assign(cron.task, { due: "2026-12-05", time: "00:30" });
   cron.devices[0].tz = "";
   const result = await cron.run();
   assert.equal(result.status, 200);
   assert.equal(result.failed, 0);
+  assert.deepEqual(cron.deliveries, [cron.devices[0].endpoint]);
   assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
 });
 
@@ -3760,4 +3865,23 @@ test("realtime import repair uploads silently but announces real changes", async
   assert.deepEqual(toasts, []);
   f.emitRemote("user", remoteRow({ ...duplicate, tasks: [{ id: "new", title: "New" }] }, "2026-11-02T12:03:00Z"));
   assert.deepEqual(toasts, ["Synced from another device"]);
+});
+
+// Push cron failure reporting on early exit
+test("push cron: logs prior user failures once when the ledger becomes unavailable", async () => {
+  const cron = pushCronFixture({ endpoints: ["first", "second"], claimError: { code: "offline" } });
+  cron.devices[0].user_id = "12345678-private";
+  cron.states.set(cron.devices[0].user_id, { tasks: [null] });
+
+  assert.deepEqual(await cron.run(), { status: 500, error: "push ledger unavailable", sent: 0, failed: 1 });
+  assert.deepEqual(cron.errors, [
+    ["[push] claim failed", "offline"],
+    ["[push] user processing failed", 1, "12345678"],
+  ]);
+});
+
+// M9 subscription pagination
+test("M9: the subscription mock excludes the cursor before applying the limit", () => {
+  const devices = ["a", "b", "c", "d"].map((endpoint) => ({ endpoint }));
+  assert.deepEqual(subscriptionPage(devices).gt("endpoint", "b").limit(1).data, [devices[2]]);
 });
