@@ -3413,3 +3413,63 @@ test("family inbox reports the confirmed batch when a later receipt is missing",
   assert.deepEqual(f.acknowledgements.map((ids) => ids.length), [200]);
   assert.deepEqual(toasts, ["200 neue Aufgaben von der Familie"]);
 });
+
+// Audit 4: malformed family repeat rules must never hang or spawn another task.
+test("invalid rules stay one-off through inbox import, completion and direct scheduling", async (t) => {
+  const monthly = (fields) => ({ freq: "monthly", interval: 1, monthly: fields });
+  const daily = { freq: "daily", interval: 1 };
+  const invalid = [
+    false, "daily", [], {}, { interval: 1 }, { ...daily, freq: "constructor" },
+    ...[0, -1, 1001, 1e9, 1.5, "2"].map((interval) => ({ ...daily, interval })),
+    ...["2", [7], [-1], [1.5], ["2"], [null]].map((weekdays) => ({ freq: "weekly", interval: 1, weekdays })),
+    monthly({}), monthly({ mode: "other" }), monthly({ mode: "weekday", weekday: 2 }),
+    ...[0, 32, "1"].map((day) => monthly({ mode: "day", day })),
+    ...[0, 5, "1"].map((nth) => monthly({ mode: "weekday", nth, weekday: 2 })),
+    ...[undefined, 7, -1, "2", null, 2.5].map((weekday) => monthly({ mode: "weekday", nth: 1, weekday })),
+    monthly({ mode: "weekday", nth: -1, weekday: 7 }),
+    ...[null, "forever", {}, { kind: "count", count: 0 }, { kind: "count", count: "2" },
+      { kind: "until" }, { kind: "until", date: "2027-02-29" }].map((end) => ({ ...daily, end })),
+  ];
+  const due = "2027-01-01";
+  const inbox = invalid.map((repeat, i) => ({ id: "bad-" + i, title: "Bad", due, recurrence: "daily", repeat }));
+  const valid = monthly({ mode: "weekday", nth: -1, weekday: 5 });
+  inbox.push({ id: "good", title: "Good", due, repeat: valid });
+  const f = syncFixture({ inbox });
+  t.after(f.setup());
+  await f.run(0);
+  const { nextOccurrence, ruleForTask } = sourceLoader()("src/lib/recurrence.ts");
+  assert.equal(f.state.tasks.length, inbox.length);
+  for (const task of f.state.tasks) {
+    if (task.sharedId !== "good") {
+      assert.equal(task.repeat, undefined);
+      assert.equal(task.recurrence, "none");
+    }
+    f.state.updateTask(task.id, { status: "done" });
+  }
+  const pending = f.state.tasks.filter((task) => task.status === "todo");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].due, "2027-02-26");
+  for (const repeat of invalid) {
+    assert.equal(ruleForTask({ repeat }).freq, "none");
+    assert.equal(vm.runInNewContext("nextOccurrence(repeat, due)", { nextOccurrence, repeat, due }, { timeout: 500 }), null);
+  }
+  assert.equal(nextOccurrence(monthly({ mode: "weekday", nth: 4, weekday: 0 }), due).date, "2027-02-28");
+  assert.equal(nextOccurrence({ freq: "weekly", interval: 1, weekdays: [0, 6] }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ ...daily, end: { kind: "until", date: "2028-02-29" } }, "2028-02-28").date, "2028-02-29");
+  // older rules without an interval and long intervals from the picker keep repeating
+  assert.equal(nextOccurrence({ freq: "daily" }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: null }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: 400 }, due).date, "2028-02-05");
+});
+
+test("family RPC guards repeat JSON identically on fresh installs and upgrades", () => {
+  const definition = (file) => readFileSync(file, "utf8")
+    .match(/create or replace function public\.inbox_add_task\([\s\S]*?\$\$;/)[0];
+  const rpc = definition("supabase/schema.sql");
+  assert.equal(definition("supabase/family.sql"), rpc);
+  assert.equal(definition("supabase/upgrades/2026-12-inbox-repeat.sql"), rpc);
+  assert.match(rpc, /jsonb_typeof\(task_repeat\) <> 'object'/);
+  assert.match(rpc, /octet_length\(task_repeat::text\) > 2048/);
+  assert.match(rpc, /coalesce\(task_repeat ->> 'freq', ''\) not in/);
+  assert.match(rpc, /task_repeat := null;\s+task_recurrence := 'none';/);
+});

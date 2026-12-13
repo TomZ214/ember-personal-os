@@ -31,9 +31,59 @@ export function defaultRule(): RepeatRule {
   return { freq: "none", interval: 1, end: { kind: "forever" } };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function integerIn(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+/** Keep only known fields from untrusted inbox or persisted data. */
+export function sanitizeRepeatRule(value: unknown): RepeatRule | undefined {
+  if (!isRecord(value)) return;
+  const { freq, interval, weekdays, monthly, end } = value;
+  // a missing interval has always meant "every 1"; the picker has no upper bound, so allow generous values
+  const every = interval ?? 1;
+  if (typeof freq !== "string" || !Object.hasOwn(REPEAT_FREQ_LABEL, freq) || !integerIn(every, 1, 1000)) return;
+  const rule: RepeatRule = { freq: freq as RepeatFreq, interval: every };
+
+  if (weekdays !== undefined) {
+    if (!Array.isArray(weekdays) || weekdays.length > 7) return;
+    for (const day of weekdays) if (!integerIn(day, 0, 6)) return;
+    rule.weekdays = [...weekdays];
+  }
+  if (monthly !== undefined) {
+    if (!isRecord(monthly)) return;
+    const { mode, day, nth, weekday } = monthly;
+    if (mode === "day") {
+      if (day !== undefined && !integerIn(day, 1, 31)) return;
+      rule.monthly = day === undefined ? { mode } : { mode, day };
+    } else if (mode === "weekday") {
+      if ((nth !== -1 && !integerIn(nth, 1, 4)) || !integerIn(weekday, 0, 6)) return;
+      rule.monthly = { mode, nth, weekday };
+    } else return;
+  }
+  if (end !== undefined) {
+    if (!isRecord(end)) return;
+    const { kind, count, date } = end;
+    if (kind === "forever") rule.end = { kind };
+    else if (kind === "count" && integerIn(count, 1, Number.MAX_SAFE_INTEGER)) rule.end = { kind, count };
+    else if (kind === "until" && typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)
+      && isValid(parse(date, "yyyy-MM-dd", new Date()))) {
+      rule.end = { kind, date };
+    } else return;
+  }
+  return rule;
+}
+
 /** normalize a task's repeat config: prefer the rich rule, fall back to legacy */
 export function ruleForTask(task: Pick<Task, "repeat" | "recurrence" | "due">): RepeatRule {
-  if (task.repeat && task.repeat.freq !== "none") return withDefaults(task.repeat);
+  if (task.repeat != null) {
+    const rule = sanitizeRepeatRule(task.repeat);
+    if (!rule) return defaultRule();
+    if (rule.freq !== "none") return withDefaults(rule);
+  }
   const legacy = task.recurrence;
   if (legacy && legacy !== "none") return { freq: legacy, interval: 1, end: { kind: "forever" } };
   return defaultRule();
@@ -57,14 +107,12 @@ function nthWeekdayOfMonth(ref: Date, nth: number, weekday: number): Date {
   const year = ref.getFullYear();
   const month = ref.getMonth();
   if (nth === -1) {
-    // walk back from the last day until the weekday matches
-    let day = getDaysInMonth(new Date(year, month, 1));
-    while (new Date(year, month, day).getDay() !== weekday) day--;
-    return new Date(year, month, day);
+    const last = getDaysInMonth(ref);
+    const offset = (new Date(year, month, last).getDay() - weekday + 7) % 7;
+    return new Date(year, month, last - offset);
   }
-  let day = 1;
-  while (new Date(year, month, day).getDay() !== weekday) day++;
-  day += (nth - 1) * 7;
+  const first = new Date(year, month, 1).getDay();
+  const day = 1 + (weekday - first + 7) % 7 + (nth - 1) * 7;
   return new Date(year, month, day);
 }
 
@@ -73,8 +121,8 @@ function nthWeekdayOfMonth(ref: Date, nth: number, weekday: number): Date {
  * Returns null when the rule has run out (count exhausted / past until date).
  */
 export function nextOccurrence(rule: RepeatRule, fromDate: string, fromTime?: string): { date: string; time?: string } | null {
-  const r = withDefaults(rule);
-  if (r.freq === "none") return null;
+  const r = sanitizeRepeatRule(rule);
+  if (!r || r.freq === "none") return null;
 
   const from = parseDate(fromDate, fromTime);
   let next: Date;
