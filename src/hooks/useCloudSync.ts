@@ -10,7 +10,7 @@ import {
 } from "@/lib/cloud";
 import { useEmber, type CloudData } from "@/lib/store";
 import { sanitizeRepeatRule } from "@/lib/recurrence";
-import { cleanCloudImports, mergeCloudData } from "@/lib/cloudMerge";
+import { cleanCloudImports, equal, mergeCloudData } from "@/lib/cloudMerge";
 import { subscribeToVaultWrites } from "@/lib/crypto";
 import { refreshPushSubscription } from "@/lib/push";
 import { toast } from "@/components/ui/toast";
@@ -472,9 +472,10 @@ function startEngine(sb: SupabaseClient): () => void {
             return;
           }
           try {
+            const previous = observed;
             if (receive(row)) {
               if (dirty()) schedule();
-              toast("Synced from another device", "info");
+              if (!equal(cleanCloudImports(previous), observed)) toast("Synced from another device", "info");
             }
           } catch (error) {
             setError(error);

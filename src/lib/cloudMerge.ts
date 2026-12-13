@@ -1,11 +1,12 @@
-import { dedupeImportedTxns } from "./finance/dedupe";
+import type { Txn } from "./types";
+import { dedupeImportedTxns, mergeImportedTxns } from "./finance/dedupe";
 import type { CloudData } from "./store";
 import { queueVaultConflict } from "./vaultConflicts";
 
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
-function equal(a: unknown, b: unknown): boolean {
+export function equal(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (Array.isArray(a) && Array.isArray(b)) {
     return a.length === b.length && a.every((value, i) => equal(value, b[i]));
@@ -36,8 +37,11 @@ function arrayKey(value: unknown, field: string): string {
 }
 
 function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean, field: string): unknown {
-  if (equal(local, remote) || (hasBase && equal(remote, base))) return local;
-  if (hasBase && equal(local, base)) return remote;
+  // Different import IDs must meet even when one entire array matches the baseline.
+  if (field !== "txns" || !Array.isArray(local) || !Array.isArray(remote)) {
+    if (equal(local, remote) || (hasBase && equal(remote, base))) return local;
+    if (hasBase && equal(local, base)) return remote;
+  } else if (local === remote) return local;
   // A missing record without a baseline could be a deletion or a new entry.
   if (remote === undefined) return local;
   if (local === undefined) return remote;
@@ -53,11 +57,7 @@ function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean,
         const b = theirs.get(key);
         if (field === "txns" && object(a) && object(b) &&
             typeof a.id === "string" && typeof b.id === "string" && a.id !== b.id) {
-          // Transactions have no updatedAt. Keep the smaller ID and prefer its
-          // version for conflicting fields. One-sided edits still follow the baseline.
-          const [first, second] = a.id < b.id ? [a, b] : [b, a];
-          const row = merge(first, second, before.get(key), hasBase, field);
-          return object(row) ? { ...row, id: first.id } : row;
+          return mergeImportedTxns([a, b] as unknown as Txn[], before.get(key) as Txn | undefined);
         }
         return merge(a, b, before.get(key), hasBase, field);
       })

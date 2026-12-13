@@ -3482,11 +3482,11 @@ test("cloud merge counts each Finanzguru occurrence once across independent stor
 test("cloud merge keeps newer import data, manual IDs and baseline deletions", () => {
   const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
   const manual = { id: "fg:a:1", amount: 5 };
-  const old = { id: "a", importKey: "fg:a:1", note: "old", updatedAt: 1 };
-  const fresh = { ...old, id: "b", note: "new", updatedAt: 2 };
+  const old = { id: "a", importKey: "fg:a:1", note: "old" };
+  const fresh = { ...old, id: "b", note: "new" };
   const a = { txns: [old, manual] };
   const b = { txns: [fresh, manual] };
-  for (const merged of [mergeCloudData(a, b), mergeCloudData(b, a)]) {
+  for (const merged of [mergeCloudData(a, b, a), mergeCloudData(b, a, a)]) {
     assert.deepEqual(structuredClone(merged.txns), [{ ...fresh, id: "a" }, manual]);
   }
   const deleted = { txns: [manual] };
@@ -3724,4 +3724,40 @@ test("import cleanup preserves genuine repeated rows and manual transactions and
   assert.equal(data.txns.length, 5);
   const other = { txns: [{ ...first, id: "m", note: "other" }] };
   assert.deepEqual(structuredClone(mergeCloudData(data, other).txns), expected);
+});
+
+// Imported transaction repairs preserve annotations and stay silent in realtime.
+test("import duplicates fill empty category and note locally and across devices", () => {
+  const load = sourceLoader();
+  const { dedupeImportedTxns } = load("src/lib/finance/dedupe.ts");
+  const { mergeCloudData } = load("src/lib/cloudMerge.ts");
+  const a = { id: "a", importKey: "fg:c:1", kind: "expense", amount: 3, date: "2026-11-01", category: "", note: " " };
+  const b = { ...a, id: "b", amount: 4, category: "Dining", note: "Coffee" };
+  const expected = [{ ...a, category: b.category, note: b.note }];
+  for (const [first, second] of [[a, b], [b, a]]) {
+    const rows = dedupeImportedTxns([first, second]);
+    assert.deepEqual(structuredClone(rows), expected);
+    assert.equal(dedupeImportedTxns(rows), rows);
+    const merged = mergeCloudData({ txns: [first] }, { txns: [second] });
+    assert.deepEqual(structuredClone(merged.txns), expected);
+    const third = { ...b, id: "z", note: "Other" };
+    assert.deepEqual(structuredClone(dedupeImportedTxns([third, first, second])), expected);
+  }
+});
+
+test("realtime import repair uploads silently but announces real changes", async (t) => {
+  const toasts = [];
+  const f = syncFixture({ family: false, toast: (message) => toasts.push(message) });
+  const txn = { id: "a", importKey: "fg:c:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [txn] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  const duplicate = { ...data, txns: [txn, { ...txn, id: "z" }] };
+  f.emitRemote("user", remoteRow(duplicate, "2026-11-02T12:02:00Z"));
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [txn]);
+  assert.deepEqual(toasts, []);
+  f.emitRemote("user", remoteRow({ ...duplicate, tasks: [{ id: "new", title: "New" }] }, "2026-11-02T12:03:00Z"));
+  assert.deepEqual(toasts, ["Synced from another device"]);
 });
