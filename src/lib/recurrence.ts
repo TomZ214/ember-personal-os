@@ -39,14 +39,31 @@ function integerIn(value: unknown, min: number, max: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 }
 
+/** The repeat picker accepts whole numbers 1..999 for "every N" and "after N times". */
+export const REPEAT_MAX = 999;
+
+/** What the picker stores for a typed number: a whole number in 1..REPEAT_MAX. */
+export function clampRepeatNumber(input: unknown): number {
+  const n = Math.floor(Number(input));
+  return Number.isFinite(n) ? Math.min(REPEAT_MAX, Math.max(1, n)) : 1;
+}
+
+/** A rule the picker may save: "until" needs a chosen date. */
+export function repeatRuleComplete(rule: RepeatRule): boolean {
+  return rule.freq === "none" || rule.end?.kind !== "until" || !!rule.end.date;
+}
+
 /** Keep only known fields from untrusted inbox or persisted data. */
 export function sanitizeRepeatRule(value: unknown): RepeatRule | undefined {
   if (!isRecord(value)) return;
   const { freq, interval, weekdays, monthly, end } = value;
-  // a missing interval has always meant "every 1"; the picker has no upper bound, so allow generous values
+  // A missing interval has always meant "every 1". Older builds of the picker
+  // stored any typed number >= 1 (e.g. 1500 or 1.5), so a positive number is
+  // rounded down and capped like the picker does now instead of being dropped.
   const every = interval ?? 1;
-  if (typeof freq !== "string" || !Object.hasOwn(REPEAT_FREQ_LABEL, freq) || !integerIn(every, 1, 1000)) return;
-  const rule: RepeatRule = { freq: freq as RepeatFreq, interval: every };
+  if (typeof freq !== "string" || !Object.hasOwn(REPEAT_FREQ_LABEL, freq)) return;
+  if (typeof every !== "number" || !Number.isFinite(every) || every < 1) return;
+  const rule: RepeatRule = { freq: freq as RepeatFreq, interval: clampRepeatNumber(every) };
 
   if (weekdays !== undefined) {
     if (!Array.isArray(weekdays) || weekdays.length > 7) return;
@@ -68,7 +85,9 @@ export function sanitizeRepeatRule(value: unknown): RepeatRule | undefined {
     if (!isRecord(end)) return;
     const { kind, count, date } = end;
     if (kind === "forever") rule.end = { kind };
-    else if (kind === "count" && integerIn(count, 1, Number.MAX_SAFE_INTEGER)) rule.end = { kind, count };
+    else if (kind === "count" && typeof count === "number" && Number.isFinite(count) && count >= 1) {
+      rule.end = { kind, count: Math.min(Number.MAX_SAFE_INTEGER, Math.floor(count)) };
+    }
     else if (kind === "until" && typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)
       && isValid(parse(date, "yyyy-MM-dd", new Date()))) {
       rule.end = { kind, date };

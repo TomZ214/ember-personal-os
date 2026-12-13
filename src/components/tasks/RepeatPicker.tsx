@@ -3,7 +3,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { row } from "@/lib/motion";
 import type { RepeatEnd, RepeatFreq, RepeatRule } from "@/lib/types";
-import { describeRepeat, type Lang } from "@/lib/recurrence";
+import { clampRepeatNumber, describeRepeat, REPEAT_MAX, repeatRuleComplete, type Lang } from "@/lib/recurrence";
 import { Input, Label, Select } from "@/components/ui/inputs";
 
 /**
@@ -44,8 +44,8 @@ const WEEKDAY_NAMES: Record<Lang, string[]> = {
 };
 
 const T: Record<Lang, Record<string, string>> = {
-  en: { repeats: "Repeats", every: "Every", onDays: "On these days", on: "On", sameDay: "the same day of the month", the: "the", ends: "Ends", never: "Never", onDate: "On date", after: "After…", times: "times" },
-  de: { repeats: "Wiederholen", every: "Alle", onDays: "An diesen Tagen", on: "Am", sameDay: "am gleichen Tag des Monats", the: "am", ends: "Endet", never: "Nie", onDate: "An Datum", after: "Nach…", times: "Mal" },
+  en: { repeats: "Repeats", every: "Every", onDays: "On these days", on: "On", sameDay: "the same day of the month", the: "the", ends: "Ends", never: "Never", onDate: "On date", after: "After…", times: "times", pickDate: "Pick an end date to save this repeat." },
+  de: { repeats: "Wiederholen", every: "Alle", onDays: "An diesen Tagen", on: "Am", sameDay: "am gleichen Tag des Monats", the: "am", ends: "Endet", never: "Nie", onDate: "An Datum", after: "Nach…", times: "Mal", pickDate: "Bitte ein Enddatum wählen, damit die Wiederholung gespeichert werden kann." },
 };
 
 export function RepeatPicker({
@@ -91,9 +91,11 @@ export function RepeatPicker({
               <Input
                 type="number"
                 min={1}
-                max={999}
+                max={REPEAT_MAX}
+                step={1}
+                inputMode="numeric"
                 value={value.interval}
-                onChange={(e) => set({ interval: Math.max(1, Number(e.target.value) || 1) })}
+                onChange={(e) => set({ interval: clampRepeatNumber(e.target.value) })}
                 className="w-20 text-center"
                 aria-label="Interval"
               />
@@ -215,9 +217,11 @@ export function RepeatPicker({
                   <Input
                     type="number"
                     min={1}
-                    max={999}
+                    max={REPEAT_MAX}
+                    step={1}
+                    inputMode="numeric"
                     value={end.count}
-                    onChange={(e) => set({ end: { kind: "count", count: Math.max(1, Number(e.target.value) || 1) } })}
+                    onChange={(e) => set({ end: { kind: "count", count: clampRepeatNumber(e.target.value) } })}
                     className="h-9 w-20 text-center"
                     aria-label="Number of times"
                   />
@@ -229,7 +233,9 @@ export function RepeatPicker({
         )}
       </AnimatePresence>
 
-      {value.freq !== "none" && (
+      {!repeatRuleComplete(value) ? (
+        <p className="text-xs text-warning" role="status">{t.pickDate}</p>
+      ) : value.freq !== "none" && (
         <p className="text-xs text-accent">{describeRepeat(value, lang)}</p>
       )}
     </div>

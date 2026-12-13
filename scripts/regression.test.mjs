@@ -3420,7 +3420,7 @@ test("invalid rules stay one-off through inbox import, completion and direct sch
   const daily = { freq: "daily", interval: 1 };
   const invalid = [
     false, "daily", [], {}, { interval: 1 }, { ...daily, freq: "constructor" },
-    ...[0, -1, 1001, 1e9, 1.5, "2"].map((interval) => ({ ...daily, interval })),
+    ...[0, -1, 0.5, NaN, Infinity, "2"].map((interval) => ({ ...daily, interval })),
     ...["2", [7], [-1], [1.5], ["2"], [null]].map((weekdays) => ({ freq: "weekly", interval: 1, weekdays })),
     monthly({}), monthly({ mode: "other" }), monthly({ mode: "weekday", weekday: 2 }),
     ...[0, 32, "1"].map((day) => monthly({ mode: "day", day })),
@@ -3460,6 +3460,10 @@ test("invalid rules stay one-off through inbox import, completion and direct sch
   assert.equal(nextOccurrence({ freq: "daily" }, due).date, "2027-01-02");
   assert.equal(nextOccurrence({ freq: "daily", interval: null }, due).date, "2027-01-02");
   assert.equal(nextOccurrence({ freq: "daily", interval: 400 }, due).date, "2028-02-05");
+  // numbers older pickers stored are rounded down and capped, not dropped
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1500 } }).interval, 999);
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1.5 } }).interval, 1);
+  assert.equal(JSON.stringify(ruleForTask({ repeat: { ...daily, end: { kind: "count", count: 2.5 } } }).end), '{"kind":"count","count":2}');
 });
 
 test("family RPC guards repeat JSON identically on fresh installs and upgrades", () => {
@@ -3472,4 +3476,53 @@ test("family RPC guards repeat JSON identically on fresh installs and upgrades",
   assert.match(rpc, /octet_length\(task_repeat::text\) > 2048/);
   assert.match(rpc, /coalesce\(task_repeat ->> 'freq', ''\) not in/);
   assert.match(rpc, /task_repeat := null;\s+task_recurrence := 'none';/);
+});
+
+// Every rule the repeat picker can save must survive sanitizeRepeatRule, so a
+// repeat never disappears silently when the task is saved or reopened.
+test("every rule the repeat picker can save passes sanitizeRepeatRule", () => {
+  const { sanitizeRepeatRule, clampRepeatNumber, repeatRuleComplete, REPEAT_MAX } = sourceLoader()("src/lib/recurrence.ts");
+  const picker = readFileSync(path.join(root, "src/components/tasks/RepeatPicker.tsx"), "utf8");
+  // the picker stores typed numbers only through clampRepeatNumber
+  assert.equal((picker.match(/clampRepeatNumber\(e\.target\.value\)/g) ?? []).length, 2);
+  assert.doesNotMatch(picker, /Number\(e\.target\.value\) \|\| 1/);
+  const freqs = [...picker.matchAll(/\{ value: "(\w+)", en:/g)].map((m) => m[1]);
+  assert.equal(freqs.length, 8);
+  // whatever someone types into "every" / "after … times"
+  const typed = ["", "0", "-3", "1", "1.5", "7", "999", "1000", "1500", "1e9", "abc", "  "];
+  for (const raw of typed) {
+    const n = clampRepeatNumber(raw);
+    assert.ok(Number.isInteger(n) && n >= 1 && n <= REPEAT_MAX, `${JSON.stringify(raw)} -> ${n}`);
+  }
+  const monthly = [undefined, { mode: "day" }, ...[1, 2, 3, 4, -1].flatMap((nth) => [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ mode: "weekday", nth, weekday })))];
+  const weekdays = [undefined, [], [1], [0, 6], [0, 1, 2, 3, 4, 5, 6]];
+  const ends = [undefined, { kind: "forever" }, { kind: "until", date: "" }, { kind: "until", date: "2027-12-31" },
+    ...typed.map((raw) => ({ kind: "count", count: clampRepeatNumber(raw) }))];
+  let checked = 0;
+  for (const freq of freqs) for (const raw of typed) for (const end of ends) {
+    const variants = freq === "weekly" ? weekdays.map((w) => ({ weekdays: w }))
+      : freq === "monthly" ? monthly.map((m) => ({ monthly: m })) : [{}];
+    for (const extra of variants) {
+      const rule = { freq, interval: clampRepeatNumber(raw), end, ...extra };
+      if (freq === "none") continue; // saved as "no repeat", never stored as a rule
+      if (!repeatRuleComplete(rule)) {
+        // "until" without a date: the save buttons stay disabled
+        assert.equal(rule.end.kind, "until");
+        assert.equal(rule.end.date, "");
+        continue;
+      }
+      const clean = sanitizeRepeatRule(rule);
+      assert.ok(clean, JSON.stringify(rule));
+      assert.equal(clean.interval, rule.interval);
+      checked++;
+    }
+  }
+  assert.ok(checked > 1000);
+  // both save paths check the rule and block "until" without a date instead of dropping it
+  for (const file of ["src/app/tasks/page.tsx", "src/app/add/[token]/page.tsx"]) {
+    const source = readFileSync(path.join(root, file), "utf8");
+    assert.match(source, /sanitizeRepeatRule\(repeat\)/, file);
+    assert.match(source, /repeatRuleComplete/, file);
+    assert.doesNotMatch(source, /repeat\.freq === "none" \? (undefined|null) : repeat,/, file);
+  }
 });
