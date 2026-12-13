@@ -1,3 +1,4 @@
+import { dedupeImportedTxns } from "./finance/dedupe";
 import type { CloudData } from "./store";
 import { queueVaultConflict } from "./vaultConflicts";
 
@@ -52,8 +53,8 @@ function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean,
         const b = theirs.get(key);
         if (field === "txns" && object(a) && object(b) &&
             typeof a.id === "string" && typeof b.id === "string" && a.id !== b.id) {
-          // Independent imports share a key. Give the smaller ID local precedence
-          // on ties (including importBatch), even when devices swap sides.
+          // Transactions have no updatedAt. Keep the smaller ID and prefer its
+          // version for conflicting fields. One-sided edits still follow the baseline.
           const [first, second] = a.id < b.id ? [a, b] : [b, a];
           const row = merge(first, second, before.get(key), hasBase, field);
           return object(row) ? { ...row, id: first.id } : row;
@@ -79,6 +80,12 @@ function merge(local: unknown, remote: unknown, base: unknown, hasBase: boolean,
   return local;
 }
 
+export function cleanCloudImports(data: CloudData): CloudData {
+  if (!Array.isArray(data.txns)) return data;
+  const txns = dedupeImportedTxns(data.txns);
+  return txns === data.txns ? data : { ...data, txns };
+}
+
 export function mergeCloudData(local: CloudData, remote: CloudData, base?: CloudData): CloudData {
   if (typeof local.vaultBlob === "string" && typeof remote.vaultBlob === "string" &&
       local.vaultBlob !== remote.vaultBlob &&
@@ -87,6 +94,10 @@ export function mergeCloudData(local: CloudData, remote: CloudData, base?: Cloud
     // Persist before returning so a storage failure cannot discard the remote vault.
     queueVaultConflict(remote.vaultBlob);
   }
+  // Normalize before equality shortcuts and before indexing rows by key.
+  local = cleanCloudImports(local);
+  remote = cleanCloudImports(remote);
+  if (base) base = cleanCloudImports(base);
   // Older snapshots omit newer top-level slices. Omission is not a deletion.
   return Object.fromEntries(Object.keys({ ...local, ...remote }).map((key) => {
     const field = key as keyof CloudData;

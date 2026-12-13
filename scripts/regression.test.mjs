@@ -3652,3 +3652,76 @@ test("push cron: a device without a stored zone still uses Europe/Berlin", async
   assert.equal(result.failed, 0);
   assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
 });
+
+// Legacy imports can already be duplicated on both sides of a completed sync.
+test("identical Finanzguru snapshots are repaired on load and uploaded once at the same sync timestamp", async (t) => {
+  const localStorage = storage();
+  const winner = { id: "a", importKey: "fg:coffee:1", importBatch: "first", amount: 3.2 };
+  const txns = [{ ...winner, id: "z", importBatch: "second" }, winner, { ...winner, id: "m" }];
+  localStorage.setItem("ember-os", JSON.stringify({ version: 3, state: { txns } }));
+  const f = syncFixture({ family: false, localStorage });
+  const row = remoteRow({ ...f.cloud.collectCloudData(), txns });
+  f.setRemote("user", row);
+  localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "user");
+  localStorage.setItem(f.cloud.LAST_SYNC_KEY, row.updated_at);
+  assert.deepEqual(structuredClone(f.state.txns), [winner], "offline hydration");
+  assert.deepEqual(JSON.parse(localStorage.getItem("ember-os")).state.txns, [winner]);
+
+  const stop = f.setup();
+  await f.run(0);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  await f.run(2500);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].previous, row.updated_at);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  stop();
+
+  // Force a fresh pull of the actual uploaded row, without a timestamp shortcut.
+  localStorage.removeItem(f.cloud.LAST_SYNC_KEY);
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  assert.equal(f.uploads.length, 1);
+});
+
+test("clean devices repair duplicate imports on account adoption and realtime pulls", async (t) => {
+  const f = syncFixture({ family: false });
+  const winner = { id: "a", importKey: "fg:coffee:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [winner, { ...winner, id: "z" }] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+
+  f.emitRemote("user", remoteRow(data, "2026-11-02T12:02:00Z"));
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  await f.run(2500);
+  assert.equal(f.uploads.length, 2);
+  assert.deepEqual(structuredClone(f.uploads[1].data.txns), [winner]);
+});
+
+test("import cleanup preserves genuine repeated rows and manual transactions and is idempotent", () => {
+  const load = sourceLoader();
+  const { parseImport } = load("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData, cleanCloudImports } = load("src/lib/cloudMerge.ts");
+  const { rows } = parseImport([
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+  ]);
+  const first = { ...rows[0], id: "a" };
+  const second = { ...rows[1], id: "b" };
+  assert.notEqual(first.importKey, second.importKey);
+  const manual = { id: first.importKey, amount: 3.2, note: "Café" };
+  const expected = [first, manual, second, { ...manual, id: "manual-2" }];
+  const data = { txns: [...expected, { ...first, id: "z", note: "duplicate" }] };
+  const merged = mergeCloudData(data, structuredClone(data), data);
+  assert.deepEqual(structuredClone(merged.txns), expected);
+  assert.equal(cleanCloudImports(merged), merged);
+  assert.equal(data.txns.length, 5);
+  const other = { txns: [{ ...first, id: "m", note: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(data, other).txns), expected);
+});
