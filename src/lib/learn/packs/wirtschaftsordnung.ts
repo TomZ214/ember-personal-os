@@ -60,7 +60,7 @@ Der Markt verteilt nach Leistung, aber nicht jeder kann etwas leisten (Krankheit
 - **Sozialversicherung**: Kranken-, Pflege-, Renten-, Arbeitslosen- und Unfallversicherung. **Solidarprinzip**: Beiträge nach dem Einkommen, Leistungen nach dem Bedarf.
 - **Progressive Einkommensteuer**: Wer mehr verdient, zahlt einen höheren Steuersatz. Das Existenzminimum bleibt steuerfrei (Grundfreibetrag).
 - **Staatliche Leistungen**: Kindergeld, Elterngeld, Wohngeld, BAföG, Grundsicherung und Sozialhilfe
-- **Schutz der Arbeitnehmer**: Kündigungsschutz, Mutterschutz, Jugendarbeitsschutz, gesetzlicher **Mindestlohn** (2026: 13,90 € pro Stunde)
+- **Schutz der Arbeitnehmer**: Kündigungsschutz, Mutterschutz, Jugendarbeitsschutz, gesetzlicher **Mindestlohn** (2026: 13,90\u00a0€ pro Stunde)
 - **Mitbestimmung**: Betriebsrat, Arbeitnehmervertreter im Aufsichtsrat
 - **Mieterschutz**: Kündigungsschutz, Mietpreisbremse
 
@@ -91,7 +91,7 @@ Manche Bücher tauschen IG und Kartell, beides sind Kooperationen. Im Zweifel gi
 - **Kartellverbot** (§ 1 GWB, in der EU Art. 101 AEUV): Absprachen, die den Wettbewerb beschränken, sind **grundsätzlich verboten**.
 - **Ausnahmen** (§ 2 und § 3 GWB): erlaubt, wenn die Zusammenarbeit den Fortschritt fördert, die Verbraucher angemessen am Vorteil beteiligt und den Wettbewerb nicht ausschaltet. Beispiele: **Normen- und Typenkartell** (einheitliche Normen und Größen), **Rationalisierungskartell**, **Mittelstandskartell** (kleine und mittlere Firmen arbeiten zusammen, um gegen die Großen mitzuhalten)
 - Seit 2005 muss nichts mehr angemeldet oder genehmigt werden: Die Unternehmen prüfen **selbst**, ob ihre Absprache erlaubt ist (Legalausnahme).
-- **Strafen**: Bußgelder bis **10 % des weltweiten Jahresumsatzes**, dazu Schadenersatz. **Kronzeugenregelung**: Wer ein Kartell als Erster meldet, kann ohne Bußgeld davonkommen (MAN beim Lkw-Kartell 2016).
+- **Strafen**: Bußgelder bis **10\u00a0% des weltweiten Jahresumsatzes**, dazu Schadenersatz. **Kronzeugenregelung**: Wer ein Kartell als Erster meldet, kann ohne Bußgeld davonkommen (MAN beim Lkw-Kartell 2016).
 - Zuständig: das **Bundeskartellamt** in Bonn, bei EU-weiten Fällen die **EU-Kommission**
 
 ## Folgen der Konzentration
@@ -106,8 +106,8 @@ Für die **Wirtschaft**:
 
 ## Wettbewerbspolitik
 Wettbewerb sorgt für niedrige Preise, gute Qualität und Innovation. Der Staat schützt ihn mit dem **GWB** (Gesetz gegen Wettbewerbsbeschränkungen, das „Kartellgesetz“). Drei Instrumente: Kartellverbot, Fusionskontrolle, Missbrauchsaufsicht.
-- **Fusionskontrolle** (vorbeugend): Größere Zusammenschlüsse (z. B. ab 500 Mio. € Umsatz weltweit zusammen) müssen **vorher** beim Bundeskartellamt angemeldet werden. Es **untersagt** sie, wenn sie den Wettbewerb erheblich behindern würden, vor allem wenn eine **marktbeherrschende Stellung** entsteht oder verstärkt wird. Ausnahme: die **Ministererlaubnis**. Das Bundeswirtschaftsministerium kann den Zusammenschluss trotzdem erlauben, wenn das Gemeinwohl überwiegt (Edeka und Kaiser's Tengelmann 2016).
-- **Missbrauchsaufsicht** (nachträglich): Marktbeherrschend zu sein ist **erlaubt**, die Macht **auszunutzen** nicht. Das Kartellamt greift ein bei überhöhten Preisen, Behinderung von Konkurrenten oder unfairer Benachteiligung von Kunden und Lieferanten. Marktbeherrschung wird ab **40 % Marktanteil** vermutet. Beispiel: das Verfahren gegen Facebook wegen der Datensammlung (2019).
+- **Fusionskontrolle** (vorbeugend): Größere Zusammenschlüsse (z. B. ab 500 Mio.\u00a0€ Umsatz weltweit zusammen) müssen **vorher** beim Bundeskartellamt angemeldet werden. Es **untersagt** sie, wenn sie den Wettbewerb erheblich behindern würden, vor allem wenn eine **marktbeherrschende Stellung** entsteht oder verstärkt wird. Ausnahme: die **Ministererlaubnis**. Das Bundeswirtschaftsministerium kann den Zusammenschluss trotzdem erlauben, wenn das Gemeinwohl überwiegt (Edeka und Kaiser's Tengelmann 2016).
+- **Missbrauchsaufsicht** (nachträglich): Marktbeherrschend zu sein ist **erlaubt**, die Macht **auszunutzen** nicht. Das Kartellamt greift ein bei überhöhten Preisen, Behinderung von Konkurrenten oder unfairer Benachteiligung von Kunden und Lieferanten. Marktbeherrschung wird ab **40\u00a0% Marktanteil** vermutet. Beispiel: das Verfahren gegen Facebook wegen der Datensammlung (2019).
 
 ## Bedürfnisse
 - **Bedürfnis**: das Gefühl eines **Mangels**, verbunden mit dem Wunsch, ihn zu beseitigen. Bedürfnisse sind **unbegrenzt**.
@@ -124,7 +124,7 @@ Wettbewerb sorgt für niedrige Preise, gute Qualität und Innovation. Der Staat 
 
 ## Bedürfnis, Bedarf, Nachfrage
 - **Bedürfnis**: Mangelgefühl, unbegrenzt – „Ich habe Durst.“
-- **Bedarf**: der Teil der Bedürfnisse, den du mit deiner **Kaufkraft** befriedigen kannst und willst – „Ich habe 2 € und will eine Cola.“
+- **Bedarf**: der Teil der Bedürfnisse, den du mit deiner **Kaufkraft** befriedigen kannst und willst – „Ich habe 2\u00a0€ und will eine Cola.“
 - **Nachfrage**: der Teil des Bedarfs, der **am Markt** als Kaufwunsch auftritt – „Ich kaufe am Kiosk eine Cola.“
 - Merksatz: Bedürfnis + Kaufkraft = Bedarf. Bedarf, der am Markt auftritt = Nachfrage.
 
@@ -164,7 +164,7 @@ Güter sind Mittel, mit denen Bedürfnisse befriedigt werden.
 - Grundproblem **Knappheit**: Die Bedürfnisse sind unbegrenzt, Güter, Geld, Zeit und Rohstoffe aber knapp. Deshalb müssen Menschen und Unternehmen **wirtschaften**: planvoll entscheiden, wie sie die knappen Mittel einsetzen.
 - **Ökonomisches Prinzip**: Mitteleinsatz und Ergebnis in ein möglichst günstiges Verhältnis bringen. Es gibt zwei Formen:
 - **Minimalprinzip** (Sparprinzip): **festes Ziel**, möglichst **wenig Mittel**. Ein bestimmtes Handy zum günstigsten Preis kaufen. Ein Betrieb stellt 1.000 Stühle mit möglichst geringen Kosten her.
-- **Maximalprinzip** (Haushaltsprinzip): **feste Mittel**, möglichst **großes Ergebnis**. Mit 50 € möglichst viel für die Party einkaufen. Mit 20.000 € Werbebudget möglichst viele Kunden gewinnen.
+- **Maximalprinzip** (Haushaltsprinzip): **feste Mittel**, möglichst **großes Ergebnis**. Mit 50\u00a0€ möglichst viel für die Party einkaufen. Mit 20.000\u00a0€ Werbebudget möglichst viele Kunden gewinnen.
 - **Trick**: Was ist fest? Das Ziel → Minimalprinzip. Die Mittel → Maximalprinzip.
 - **Falsch** ist „mit möglichst wenig Mitteln möglichst viel erreichen“: Beides gleichzeitig geht nicht. Das Minimum an Mitteln wäre null, und mit nichts erreichst du nichts.
 - Manche Bücher nennen noch das **Optimumprinzip**: Weder Ziel noch Mittel sind fest, gesucht ist das günstigste Verhältnis zwischen beiden.
@@ -205,7 +205,13 @@ Preis p (€)
 \`\`\`
 
 - Beschriften: beide Achsen mit Größe und Einheit („Preis in €“, „Menge in Stück“), die Kurve mit **N**
-- Beispiel, Nachfrageplan einer Eisdiele: 2,50 € → 20 Kugeln am Tag, 2,00 € → 40, 1,50 € → 70, 1,00 € → 100
+
+Beispiel, Nachfrageplan einer Eisdiele (Kugeln am Tag):
+2,50\u00a0€ → 20 Kugeln
+2,00\u00a0€ → 40 Kugeln
+1,50\u00a0€ → 70 Kugeln
+1,00\u00a0€ → 100 Kugeln
+
 - **Bewegung oder Verschiebung**: Ändert sich der **Preis** des Gutes, bewegst du dich **auf** der Kurve. Ändert sich etwas **anderes** (Einkommen, Mode, Preis eines Ersatzguts), **verschiebt** sich die ganze Kurve: mehr Nachfrage nach rechts, weniger nach links.
 
 ## Typische Fallen
@@ -244,16 +250,16 @@ Preis p (€)
     { id: "vertikal", front: "Vertikaler Zusammenschluss", back: "Unternehmen aufeinanderfolgender Stufen: Brauerei + Hopfenbauer (rückwärts) oder Brauerei + Getränkemarkt (vorwärts). Ziel: Beschaffung und Absatz sichern." },
     { id: "diagonal", front: "Diagonaler (anorganischer) Zusammenschluss", back: "Unternehmen ganz verschiedener Branchen, z. B. Autohersteller + Versicherung. Es entsteht ein Mischkonzern. Ziel: Risiko streuen." },
     { id: "kartellrecht", front: "Sind Kartelle erlaubt?", back: "Grundsätzlich nein: Kartellverbot nach § 1 GWB (EU: Art. 101 AEUV). Ausnahmen, wenn die Absprache den Fortschritt fördert, die Verbraucher am Vorteil beteiligt und den Wettbewerb nicht ausschaltet, z. B. Normen- und Mittelstandskartelle. Anmelden muss man seit 2005 nichts mehr." },
-    { id: "kartell-strafe", front: "Was droht bei einem verbotenen Kartell?", back: "Bußgelder bis 10 % des weltweiten Jahresumsatzes, dazu Schadenersatz.\nKronzeugenregelung: Wer das Kartell als Erster meldet, kann ohne Bußgeld davonkommen (MAN beim Lkw-Kartell 2016)." },
+    { id: "kartell-strafe", front: "Was droht bei einem verbotenen Kartell?", back: "Bußgelder bis 10\u00a0% des weltweiten Jahresumsatzes, dazu Schadenersatz.\nKronzeugenregelung: Wer das Kartell als Erster meldet, kann ohne Bußgeld davonkommen (MAN beim Lkw-Kartell 2016)." },
     { id: "konz-verbraucher", front: "Was bedeutet Konzentration für die Verbraucher?", back: "Möglich: niedrigere Preise durch Kostenvorteile, bessere Produkte durch mehr Forschung.\nAber: weniger Wettbewerb, dadurch oft höhere Preise, schlechtere Qualität und weniger Auswahl." },
     { id: "konz-wirtschaft", front: "Was bedeutet Konzentration für die Wirtschaft?", back: "Vorteil: international wettbewerbsfähige Großunternehmen.\nNachteile: Marktmacht, kleine und mittlere Firmen werden verdrängt, Arbeitsplätze fallen weg, politischer Einfluss, „too big to fail“." },
     { id: "fusionskontrolle", front: "Fusionskontrolle", back: "Vorbeugend: Größere Zusammenschlüsse müssen vorher beim Bundeskartellamt angemeldet werden. Es untersagt sie, wenn sie den Wettbewerb erheblich behindern würden, vor allem wenn eine marktbeherrschende Stellung entsteht. Ausnahme: Ministererlaubnis." },
-    { id: "missbrauchsaufsicht", front: "Missbrauchsaufsicht", back: "Nachträglich: Marktbeherrschend zu sein ist erlaubt, die Macht auszunutzen nicht. Das Kartellamt greift ein bei überhöhten Preisen oder wenn Konkurrenten behindert werden. Marktbeherrschung wird ab 40 % Marktanteil vermutet." },
+    { id: "missbrauchsaufsicht", front: "Missbrauchsaufsicht", back: "Nachträglich: Marktbeherrschend zu sein ist erlaubt, die Macht auszunutzen nicht. Das Kartellamt greift ein bei überhöhten Preisen oder wenn Konkurrenten behindert werden. Marktbeherrschung wird ab 40\u00a0% Marktanteil vermutet." },
     { id: "beduerfnis", front: "Bedürfnis", back: "Das Gefühl eines Mangels, verbunden mit dem Wunsch, ihn zu beseitigen. Bedürfnisse sind unbegrenzt." },
     { id: "dringlichkeit", front: "Bedürfnisse nach Dringlichkeit", back: "Existenzbedürfnisse: zum Überleben (Essen, Wohnung)\nKulturbedürfnisse: aus dem gesellschaftlichen Umfeld (Bücher, Kino, Smartphone)\nLuxusbedürfnisse: weit über dem Üblichen (Yacht, Luxusuhr)" },
     { id: "individual-kollektiv", front: "Individual- und Kollektivbedürfnisse", back: "Individualbedürfnisse befriedigt jeder für sich (Essen, Kleidung). Kollektivbedürfnisse kann nur die Gemeinschaft befriedigen, meist der Staat (Sicherheit, Straßen, Schulen)." },
     { id: "latent-manifest", front: "Latente und manifeste Bedürfnisse", back: "Manifest: bewusst, du spürst es (Hunger).\nLatent: unbewusst, schlummert noch und wird z. B. durch Werbung oder ein neues Produkt geweckt." },
-    { id: "bedarf-nachfrage", front: "Bedürfnis, Bedarf, Nachfrage: Wie hängen sie zusammen?", back: "Bedürfnis: Mangelgefühl (Durst)\nBedarf: Bedürfnis mit Kaufkraft (ich habe 2 € für eine Cola)\nNachfrage: Bedarf, der am Markt auftritt (ich kaufe die Cola)" },
+    { id: "bedarf-nachfrage", front: "Bedürfnis, Bedarf, Nachfrage: Wie hängen sie zusammen?", back: "Bedürfnis: Mangelgefühl (Durst)\nBedarf: Bedürfnis mit Kaufkraft (ich habe 2\u00a0€ für eine Cola)\nNachfrage: Bedarf, der am Markt auftritt (ich kaufe die Cola)" },
     { id: "maslow-stufen", front: "Die fünf Stufen der Bedürfnispyramide nach Maslow, von unten nach oben", back: "1. Physiologische Grundbedürfnisse\n2. Sicherheit\n3. Soziale Bedürfnisse\n4. Wertschätzung (Anerkennung)\n5. Selbstverwirklichung" },
     { id: "maslow-idee", front: "Grundidee der Bedürfnispyramide", back: "Die Bedürfnisse bauen aufeinander auf: Erst wenn eine Stufe weitgehend befriedigt ist, wird die nächsthöhere wichtig. Stufen 1 bis 4 sind Defizitbedürfnisse, Stufe 5 ist ein Wachstumsbedürfnis." },
     { id: "freie-gueter", front: "Freie und wirtschaftliche Güter", back: "Freie Güter gibt es unbegrenzt, sie kosten nichts (Luft, Sonnenlicht). Wirtschaftliche Güter sind knapp, müssen meist hergestellt werden und haben einen Preis." },
@@ -266,7 +272,7 @@ Preis p (€)
     { id: "wirtschaften", front: "Warum müssen Menschen und Unternehmen wirtschaften?", back: "Weil die Bedürfnisse unbegrenzt, die Güter und Mittel aber knapp sind. Wirtschaften heißt: planvoll entscheiden, wie man die knappen Mittel einsetzt." },
     { id: "oek-prinzip", front: "Ökonomisches Prinzip", back: "Mitteleinsatz und Ergebnis in ein möglichst günstiges Verhältnis bringen. Zwei Formen: Minimalprinzip (Ziel fest) und Maximalprinzip (Mittel fest)." },
     { id: "minimalprinzip", front: "Minimalprinzip", back: "Festes Ziel, möglichst wenig Mittel.\nBeispiel: ein bestimmtes Handy zum günstigsten Preis kaufen." },
-    { id: "maximalprinzip", front: "Maximalprinzip", back: "Feste Mittel, möglichst großes Ergebnis.\nBeispiel: mit 50 € so viel wie möglich für die Party einkaufen." },
+    { id: "maximalprinzip", front: "Maximalprinzip", back: "Feste Mittel, möglichst großes Ergebnis.\nBeispiel: mit 50\u00a0€ so viel wie möglich für die Party einkaufen." },
     { id: "unternehmensziele", front: "Ziele unternehmerischen Handelns", back: "Ökonomisch: Gewinn, Umsatz, Marktanteil, Liquidität\nSozial: sichere Arbeitsplätze, faire Löhne, Weiterbildung\nÖkologisch: Umwelt schonen, Ressourcen und CO₂ sparen" },
     { id: "nachhaltigkeit", front: "Nachhaltiges Wirtschaften", back: "Die Bedürfnisse von heute befriedigen, ohne die Chancen künftiger Generationen zu gefährden. Drei gleichberechtigte Säulen: Ökonomie, Ökologie, Soziales." },
     { id: "markt", front: "Markt", back: "Jeder Ort, an dem Angebot und Nachfrage zusammentreffen und sich der Preis bildet. Real (Wochenmarkt, Börse) oder virtuell (Online-Shop)." },
@@ -434,14 +440,14 @@ Preis p (€)
     },
     {
       id: "marktanteil",
-      prompt: "Ein Unternehmen hat 60 % Marktanteil. Was gilt?",
+      prompt: "Ein Unternehmen hat 60\u00a0% Marktanteil. Was gilt?",
       options: [
         "Das ist erlaubt, nur der Missbrauch der Marktmacht ist verboten",
         "Das ist verboten, das Unternehmen muss aufgespalten werden",
         "Das ist nur mit einer Ministererlaubnis erlaubt",
         "Das ist erlaubt, solange es seine Preise anmeldet",
       ],
-      explain: "Ab 40 % wird Marktbeherrschung vermutet. Verboten ist erst, die Macht auszunutzen, etwa mit überhöhten Preisen. Dagegen greift die Missbrauchsaufsicht.",
+      explain: "Ab 40\u00a0% wird Marktbeherrschung vermutet. Verboten ist erst, die Macht auszunutzen, etwa mit überhöhten Preisen. Dagegen greift die Missbrauchsaufsicht.",
     },
     {
       id: "ministererlaubnis",
@@ -491,9 +497,9 @@ Preis p (€)
     },
     {
       id: "bedarf",
-      prompt: "Lena hat Hunger und 5 € in der Tasche. Sie überlegt, sich ein Brötchen zu kaufen. Was liegt vor?",
+      prompt: "Lena hat Hunger und 5\u00a0€ in der Tasche. Sie überlegt, sich ein Brötchen zu kaufen. Was liegt vor?",
       options: ["Bedarf", "Nachfrage", "Nur ein Bedürfnis", "Angebot"],
-      explain: "Das Bedürfnis (Hunger) trifft auf Kaufkraft (5 €): Bedarf. Nachfrage wird es erst, wenn sie beim Bäcker kauft.",
+      explain: "Das Bedürfnis (Hunger) trifft auf Kaufkraft (5\u00a0€): Bedarf. Nachfrage wird es erst, wenn sie beim Bäcker kauft.",
     },
     {
       id: "maslow-unten",
@@ -572,7 +578,7 @@ Preis p (€)
     },
     {
       id: "superior",
-      prompt: "Das Einkommen steigt um 10 %, die Ausgaben für Fernreisen um 25 %. Fernreisen sind hier …",
+      prompt: "Das Einkommen steigt um 10\u00a0%, die Ausgaben für Fernreisen um 25\u00a0%. Fernreisen sind hier …",
       options: ["superiore Güter", "normale Güter", "inferiore Güter", "Substitutionsgüter"],
       explain: "Die Nachfrage steigt stärker als das Einkommen, also überproportional: superior.",
     },
@@ -595,9 +601,9 @@ Preis p (€)
     },
     {
       id: "maximal",
-      prompt: "Mit 20.000 € Werbebudget will eine Bank möglichst viele neue Kunden gewinnen. Welches Prinzip ist das?",
+      prompt: "Mit 20.000\u00a0€ Werbebudget will eine Bank möglichst viele neue Kunden gewinnen. Welches Prinzip ist das?",
       options: ["Maximalprinzip", "Minimalprinzip", "Sparprinzip", "Solidarprinzip"],
-      explain: "Die Mittel (20.000 €) sind fest, das Ergebnis soll möglichst groß sein. Das Sparprinzip ist ein anderer Name für das Minimalprinzip.",
+      explain: "Die Mittel (20.000\u00a0€) sind fest, das Ergebnis soll möglichst groß sein. Das Sparprinzip ist ein anderer Name für das Minimalprinzip.",
     },
     {
       id: "falsches-prinzip",
