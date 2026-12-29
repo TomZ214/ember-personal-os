@@ -7,6 +7,8 @@
  * (potentially huge) ciphertext into memory. Deliberately NOT cloud-synced.
  */
 
+import { createDatabase } from "./idb";
+
 export interface MediaMeta {
   id: string;
   name: string;
@@ -20,59 +22,31 @@ const DB = "ember-vault-media";
 const META = "meta";
 const CIPHER = "cipher";
 
-function open(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(META)) db.createObjectStore(META, { keyPath: "id" });
-      if (!db.objectStoreNames.contains(CIPHER)) db.createObjectStore(CIPHER);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
+const transaction = createDatabase(DB, (db) => {
+  if (!db.objectStoreNames.contains(META)) db.createObjectStore(META, { keyPath: "id" });
+  if (!db.objectStoreNames.contains(CIPHER)) db.createObjectStore(CIPHER);
+});
 
 export async function putMedia(meta: MediaMeta, cipher: ArrayBuffer): Promise<void> {
-  const db = await open();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([META, CIPHER], "readwrite");
+  await transaction([META, CIPHER], "readwrite", (tx) => {
     tx.objectStore(META).put(meta);
     tx.objectStore(CIPHER).put(cipher, meta.id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
   });
 }
 
 export async function listMedia(): Promise<MediaMeta[]> {
-  const db = await open();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(META).objectStore(META).getAll();
-    req.onsuccess = () => {
-      const rows = (req.result as MediaMeta[]) ?? [];
-      rows.sort((a, b) => b.addedAt.localeCompare(a.addedAt));
-      resolve(rows);
-    };
-    req.onerror = () => reject(req.error);
-  });
+  const rows = await transaction<MediaMeta[]>(META, "readonly", (tx) => tx.objectStore(META).getAll());
+  return (rows ?? []).sort((a, b) => b.addedAt.localeCompare(a.addedAt));
 }
 
 export async function getCipher(id: string): Promise<ArrayBuffer | null> {
-  const db = await open();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(CIPHER).objectStore(CIPHER).get(id);
-    req.onsuccess = () => resolve((req.result as ArrayBuffer) ?? null);
-    req.onerror = () => reject(req.error);
-  });
+  const cipher = await transaction<ArrayBuffer>(CIPHER, "readonly", (tx) => tx.objectStore(CIPHER).get(id));
+  return cipher ?? null;
 }
 
 export async function deleteMedia(id: string): Promise<void> {
-  const db = await open();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([META, CIPHER], "readwrite");
+  await transaction([META, CIPHER], "readwrite", (tx) => {
     tx.objectStore(META).delete(id);
     tx.objectStore(CIPHER).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
   });
 }

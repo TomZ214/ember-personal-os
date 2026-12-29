@@ -128,6 +128,15 @@ begin
   if task_recurrence is null or task_recurrence not in ('none', 'daily', 'weekly', 'monthly') then
     task_recurrence := 'none';
   end if;
+  if task_repeat is not null and (
+    jsonb_typeof(task_repeat) <> 'object'
+    or octet_length(task_repeat::text) > 2048
+    or coalesce(task_repeat ->> 'freq', '') not in
+      ('none', 'hourly', 'daily', 'weekly', 'monthly', 'yearly', 'weekdays', 'weekends')
+  ) then
+    task_repeat := null;
+    task_recurrence := 'none';
+  end if;
   -- a time only makes sense with a date, and must look like HH:mm
   if task_due is null or task_time !~ '^([01][0-9]|2[0-3]):[0-5][0-9]$' then
     task_time := null;

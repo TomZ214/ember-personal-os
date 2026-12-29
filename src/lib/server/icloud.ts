@@ -302,7 +302,8 @@ export async function sendICloud(input: GmailSendInput, asDraft: boolean): Promi
     const MailComposer = (await import("nodemailer/lib/mail-composer")).default;
     const raw: Buffer = await new MailComposer(mail).compile().build();
     await withImap(session, async (client) => {
-      await client.append(BOX_MAILBOX.drafts, raw, ["\\Seen", "\\Draft"]);
+      const appended = await client.append(BOX_MAILBOX.drafts, raw, ["\\Seen", "\\Draft"]);
+      if (!appended) throw new ICloudError("iCloud could not save the draft");
     });
     return;
   }

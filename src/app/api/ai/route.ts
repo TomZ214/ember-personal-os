@@ -1,4 +1,4 @@
-import { checkAiAccess } from "@/lib/server/ai-access";
+import { aiAccessConfigured, checkAiAccess } from "@/lib/server/ai-access";
 import { NextResponse, type NextRequest } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 
@@ -43,7 +43,7 @@ function provider(): "anthropic" | "openai" | null {
 }
 
 export async function GET() {
-  return NextResponse.json({ configured: provider() !== null });
+  return NextResponse.json({ configured: provider() !== null && aiAccessConfigured() });
 }
 
 /* ---------- provider calls ---------- */

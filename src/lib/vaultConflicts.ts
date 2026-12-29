@@ -2,20 +2,37 @@ import { SYNC_OWNER_KEY } from "./cloud";
 import { decryptVault, encryptVault, readVaultBlob, saveVaultBlob, VaultChangedError, type VaultBlob } from "@/lib/crypto";
 import type { VaultEntry, VaultRecord } from "./types";
 
+const MAX_CLOCK_SKEW = 5 * 60 * 1000;
+
 export function visibleVaultEntries(records: VaultRecord[]): VaultEntry[] {
   return records.filter((record): record is VaultEntry => !("deletedAt" in record));
 }
 
-export function pruneVaultTombstones(records: VaultRecord[]): VaultRecord[] {
+export function pruneVaultTombstones(records: VaultRecord[], now = Date.now()): VaultRecord[] {
   // Give offline devices 90 days to sync deletions while bounding the size of the vault.
-  const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
-  return records.filter((record) => !("deletedAt" in record) || recordTime(record) >= cutoff);
+  const cutoff = now - 90 * 24 * 60 * 60 * 1000;
+  const latest = now + MAX_CLOCK_SKEW;
+  return records.flatMap((record) => {
+    const time = recordTime(record);
+    if ("deletedAt" in record && time < cutoff) return [];
+    if (time <= latest) return [record];
+    // Persist the cap so an outlier cannot keep extending its retention on each save.
+    const timestamp = new Date(latest).toISOString();
+    return ["deletedAt" in record ? { ...record, deletedAt: timestamp } : { ...record, updatedAt: timestamp }];
+  });
 }
 
 function recordTime(record: VaultRecord): number {
   const timestamp = "deletedAt" in record ? record.deletedAt : record.updatedAt;
   const time = typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
   return Number.isFinite(time) ? time : -Infinity;
+}
+
+function isNewer(entry: VaultRecord, current: VaultRecord, latest: number): boolean {
+  // A clock that runs ahead counts as "now + 5 minutes" at most. Its change can
+  // win this merge, but the capped time is what gets saved, so any later real
+  // change beats it instead of losing to it for months.
+  return Math.min(recordTime(entry), latest) > Math.min(recordTime(current), latest);
 }
 
 function conflictKey(): string {
@@ -38,6 +55,8 @@ export async function mergeVaultConflicts(pass: string, entries: VaultRecord[], 
   const pending = readConflicts(key);
   const merged = new Map(entries.map((entry) => [entry.id, entry]));
   const recovered = new Set<string>();
+  const now = Date.now();
+  const latest = now + MAX_CLOCK_SKEW;
 
   for (const copy of pending) {
     try {
@@ -47,7 +66,7 @@ export async function mergeVaultConflicts(pass: string, entries: VaultRecord[], 
       for (const entry of list) {
         const current = merged.get(entry.id);
         // Ties favor the local record first, then the order of the queue.
-        if (!current || recordTime(entry) > recordTime(current)) merged.set(entry.id, entry);
+        if (!current || isNewer(entry, current, latest)) merged.set(entry.id, entry);
       }
       recovered.add(copy);
     } catch {
@@ -58,7 +77,7 @@ export async function mergeVaultConflicts(pass: string, entries: VaultRecord[], 
   if (key !== conflictKey() || readVaultBlob() !== raw) throw new VaultChangedError();
   if (!recovered.size) return { entries, raw, status: "unlocked" } as const;
 
-  const next = pruneVaultTombstones([...merged.values()]);
+  const next = pruneVaultTombstones([...merged.values()], now);
   let saved: string;
   try {
     const blob = await encryptVault(pass, JSON.stringify(next));

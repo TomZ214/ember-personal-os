@@ -53,14 +53,13 @@ function sourceLoader(mocks = {}, globals = {}) {
   return (file) => load(path.join(root, file));
 }
 
-function syncFixture({ family = true, localStorage = storage() } = {}) {
+function syncFixture({ family = true, clientReady, localStorage = storage(), inbox = family ? [{ id: "family-task", title: "Family task" }] : [], toast = () => {} } = {}) {
   let effect, auth;
   let session = { user: { id: "user", email: "test@example.com" } };
   let pulls = 0, claims = 0, pushes = 0;
   const uploads = [], acknowledgements = [];
   const remote = new Map();
   let pull = async (uid) => remote.get(uid) ?? null;
-  let inbox = family ? [{ id: "family-task", title: "Family task" }] : [];
   let acknowledge = async () => {};
   let beforePush = async () => {};
   const timers = new Map();
@@ -93,7 +92,7 @@ function syncFixture({ family = true, localStorage = storage() } = {}) {
       }),
     },
     "@/lib/push": { refreshPushSubscription: async () => {} },
-    "@/components/ui/toast": { toast() {} },
+    "@/components/ui/toast": { toast },
   };
   const load = sourceLoader(mocks, {
     localStorage,
@@ -104,7 +103,7 @@ function syncFixture({ family = true, localStorage = storage() } = {}) {
   const crypto = load("src/lib/crypto.ts");
   const { useEmber } = load("src/lib/store.ts");
   mocks["@/lib/cloud"] = {
-    ...cloud, supabase: async () => sb, cloudConfigured: () => true,
+    ...cloud, supabase: async () => { if (clientReady) await clientReady; return sb; }, cloudConfigured: () => true,
     deviceId: () => "device",
     pullCloud: async (uid) => { pulls++; return pull(uid); },
     pushCloud: async (uid, data, previous, isCurrent, expectedOwner = uid) => {
@@ -123,7 +122,7 @@ function syncFixture({ family = true, localStorage = storage() } = {}) {
     readInboxTasks: async () => { claims++; return inbox; },
     acknowledgeInboxTasks: async (_uid, ids) => {
       acknowledgements.push(ids);
-      await acknowledge();
+      await acknowledge(ids);
       inbox = inbox.filter((row) => !ids.includes(row.id));
     },
     reconcileSharedTasks: async () => {},
@@ -1846,13 +1845,13 @@ test("H6: the shared push sender only contacts approved HTTPS services", async (
   const requests = [];
   let statusCode;
   const { sendPush } = sourceLoader({
-    "web-push": { default: {
+    "web-push": {
       setVapidDetails() {},
       sendNotification: async ({ endpoint }) => {
         requests.push(endpoint);
         if (statusCode) throw { statusCode };
       },
-    } },
+    },
   }, { process: { env: {} }, URL, console: { error() {} } })("src/lib/server/push.ts");
   const send = (endpoint) => sendPush({ endpoint, p256dh: "key", auth: "secret" }, { title: "Test" });
 
@@ -2063,6 +2062,20 @@ test("M8: only undefined event reminders default to 30 minutes", () => {
   assert.deepEqual(keys(600), [`evtrem-legacy-${date}`, `evtrem-at-start-${date}`]);
 });
 
+function subscriptionPage(devices) {
+  let after;
+  return {
+    gt(column, value) {
+      assert.equal(column, "endpoint");
+      after = value;
+      return this;
+    },
+    limit(size) {
+      return { data: devices.filter((d) => after === undefined || d.endpoint > after).slice(0, size) };
+    },
+  };
+}
+
 test("M9: the cron retries a failed device, keeps successes and removes expired subscriptions", async () => {
   let devices = ["ok"].map((endpoint) => ({ endpoint, user_id: "u", tz: "UTC" }));
   const sent = [];
@@ -2083,8 +2096,10 @@ test("M9: the cron retries a failed device, keeps successes and removes expired 
     from(table) {
       let finish, key;
       return {
-        select: () => table === "push_subscriptions" ? { data: devices } : {
-          in: async () => ({ data: [{ user_id: "u", data: {} }] }),
+        select: () => table === "push_subscriptions" ? {
+          order: () => subscriptionPage(devices),
+        } : {
+          in: () => ({ overrideTypes: () => ({ data: [{ user_id: "u" }] }) }),
         },
         update(row) { finish = () => ledger.set(key, row); return this; },
         delete() { finish = () => ledger.delete(key); return this; },
@@ -2638,7 +2653,12 @@ test("push dedupe: the schema and upgrade reserve the ledger row without an expi
   assert.match(upgrade, /on conflict \(user_id, key\) do nothing;/);
 });
 
-function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] } = {}) {
+function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"], claimError, stateError, beforePage } = {}) {
+  const warnings = [];
+  const errors = [];
+  const pages = [];
+  const batches = [];
+  const states = new Map();
   let now = Date.parse("2026-12-04T09:00:00Z");
   let updates = 0;
   const deliveries = [];
@@ -2649,19 +2669,59 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
   const devices = endpoints.map((id) => ({
     user_id: "u", endpoint: `https://fcm.googleapis.com/${id}`, tz: "UTC", p256dh: "key", auth: "secret",
   }));
+  const subscriptions = [...devices];
+  const hasUser = (id) => devices.some((device) => device.user_id === id);
   const sb = {
     async rpc(name, { p_user_id, p_notification_key, p_delivery_key, p_claim_id }) {
       assert.equal(name, "claim_push_delivery");
-      assert.equal(p_user_id, "u");
+      assert.ok(hasUser(p_user_id));
       claims.push(p_delivery_key);
+      if (claimError) return { error: claimError };
       if (ledger.has(p_notification_key) || ledger.has(p_delivery_key)) return { data: false };
       ledger.set(p_delivery_key, { sent_at: new Date(now).toISOString(), claim_id: p_claim_id });
       return { data: true };
     },
     from(table) {
-      if (table === "push_subscriptions") return { select: async () => ({ data: devices }) };
+      if (table === "push_subscriptions") return {
+        select: () => ({
+          order(column) {
+            assert.equal(column, "endpoint");
+            let after;
+            return {
+              gt(field, value) {
+                assert.equal(field, "endpoint");
+                after = value;
+                return this;
+              },
+              limit(size) {
+                assert.equal(size, 1000);
+                beforePage?.(pages.length, subscriptions);
+                pages.push(after);
+                const data = subscriptions
+                  .filter((d) => after === undefined || d.endpoint.localeCompare(after) > 0)
+                  .sort((a, b) => a.endpoint.localeCompare(b.endpoint))
+                  .slice(0, size);
+                return { data };
+              },
+            };
+          },
+        }),
+      };
       if (table === "os_state") return {
-        select: () => ({ in: async () => ({ data: [{ user_id: "u", data: state }] }) }),
+        select: (fields) => ({
+          in(column, ids) {
+            assert.equal(column, "user_id");
+            batches.push(ids.length);
+            const rows = ids.map((user_id) => {
+              assert.ok(hasUser(user_id));
+              const data = states.get(user_id) ?? state;
+              if (!fields.includes("->")) return { user_id, data };
+              return { user_id, tasks: data.tasks, events: data.events, notifications: data.settings?.notifications };
+            });
+            const result = stateError ? { error: stateError } : { data: rows };
+            return { ...result, overrideTypes: () => result };
+          },
+        }),
       };
       assert.equal(table, "push_log");
       let key;
@@ -2681,7 +2741,7 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
           return this;
         },
         eq(column, value) {
-          if (column === "user_id") assert.equal(value, "u");
+          if (column === "user_id") assert.ok(hasUser(value));
           if (column === "key") key = value;
           if (column === "claim_id") {
             if (ledger.get(key)?.claim_id === value) return finish();
@@ -2695,27 +2755,27 @@ function pushCronFixture({ send, failFirstUpdate = false, endpoints = ["first"] 
   };
   const { GET } = sourceLoader({
     "@supabase/supabase-js": { createClient: () => sb },
-    "web-push": { default: {
+    "web-push": {
       setVapidDetails() {},
       async sendNotification({ endpoint }) {
         deliveries.push(endpoint);
         await send?.(deliveries.length);
       },
-    } },
+    },
   }, {
     Date: class extends Date {
       constructor(...args) { super(...(args.length ? args : [now])); }
       static now() { return now; }
     },
     URL,
-    console: { error() {} },
+    console: { error: (...args) => errors.push(args), warn: (...args) => warnings.push(args) },
     process: { env: {
       ...supabaseEnv, CRON_SECRET: "secret", SUPABASE_SERVICE_ROLE_KEY: "service",
       NEXT_PUBLIC_VAPID_PUBLIC_KEY: "public", VAPID_PRIVATE_KEY: "private",
     } },
   })("src/app/api/cron/push/route.ts");
   return {
-    deliveries, ledger, claims, task,
+    deliveries, ledger, claims, task, devices, states, warnings, errors, pages, batches,
     advance: (minutes) => { now += minutes * 60_000; },
     run: async () => {
       const response = await GET(new Request("https://ember.example/api/cron/push", {
@@ -2791,7 +2851,7 @@ test("push dedupe: a timeout with an unknown outcome keeps the reservation", asy
 test("push sender: unreachable push service may be retried, an unclear outcome may not", async () => {
   let failure;
   const { sendPush } = sourceLoader({
-    "web-push": { default: { setVapidDetails() {}, sendNotification: async () => { throw failure; } } },
+    "web-push": { setVapidDetails() {}, sendNotification: async () => { throw failure; } },
   }, { process: { env: {} }, URL, console: { error() {} } })("src/lib/server/push.ts");
   const send = () => sendPush({ endpoint: "https://fcm.googleapis.com/push", p256dh: "key", auth: "secret" }, { title: "Test" });
   for (const code of ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"]) {
@@ -2862,6 +2922,27 @@ test("startFresh clears inbox receipts before the new account starts syncing", a
   cleanup();
 });
 
+function envArrayNames(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
+  const names = [];
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text.endsWith("_ENV")) {
+      let initializer = node.initializer;
+      while (initializer && (ts.isAsExpression(initializer) || ts.isSatisfiesExpression(initializer) || ts.isParenthesizedExpression(initializer))) {
+        initializer = initializer.expression;
+      }
+      if (initializer && ts.isArrayLiteralExpression(initializer)) {
+        for (const value of initializer.elements) {
+          if (ts.isStringLiteralLike(value)) names.push(value.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return names;
+}
+
 // Docs match the code: no removed modules, a complete .env.example, the real cron interval.
 test("Docs: no contacts module, .env.example lists every variable, cron comment matches schedule", () => {
   const read = (file) => readFileSync(path.join(root, file), "utf8");
@@ -2893,16 +2974,20 @@ test("Docs: no contacts module, .env.example lists every variable, cron comment 
   const listed = new Set([...example.matchAll(/^([A-Z0-9_]+)=/gm)].map((m) => m[1]));
   const runtime = new Set(["NODE_ENV", "URL", "COMMIT_REF", "NEXT_PUBLIC_APP_REVISION"]);
   const used = new Set();
-  const walk = (dir) => {
+  const walk = (dir, scanEnvArrays = false) => {
     for (const entry of require("node:fs").readdirSync(path.join(root, dir), { withFileTypes: true })) {
       const rel = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(rel);
-      else if (/\.(ts|tsx|mts)$/.test(entry.name)) {
-        for (const m of read(rel).matchAll(/process\.env\.([A-Z0-9_]+)/g)) used.add(m[1]);
+      if (entry.isDirectory()) walk(rel, scanEnvArrays);
+      else if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(entry.name)) {
+        const source = read(rel);
+        for (const m of source.matchAll(/process\.env\.([A-Z0-9_]+)/g)) used.add(m[1]);
+        if (scanEnvArrays) {
+          for (const name of envArrayNames(rel, source)) used.add(name);
+        }
       }
     }
   };
-  walk("src");
+  walk("src", true);
   walk("netlify");
   for (const name of used) {
     if (!runtime.has(name)) assert.ok(listed.has(name), `.env.example misses ${name}`);
@@ -2936,4 +3021,1187 @@ test("Dependabot watches npm, GitHub Actions and Cargo every week", () => {
   }
   assert.ok(existsSync(path.join(root, "src-tauri/Cargo.toml")));
   assert.ok(existsSync(path.join(root, "package-lock.json")));
+});
+
+// Every SQL file that installs claim_push_delivery installs the same
+// reserve-before-send version, so upgrade order cannot bring back expiring claims.
+test("push claim SQL: all files install the same non-expiring claim function", () => {
+  const files = ["supabase/schema.sql", "supabase/upgrades/2026-12-push-delivery-claims.sql", "supabase/upgrades/2026-12-push-dedupe.sql"];
+  const bodies = files.map((file) => {
+    const sql = readFileSync(path.join(root, file), "utf8");
+    // Only the push cron (service role) may claim deliveries.
+    assert.match(sql, /revoke execute on function public\.claim_push_delivery\(uuid, text, text, uuid\) from public, anon, authenticated;/, `${file} revokes claim_push_delivery`);
+    assert.match(sql, /grant execute on function public\.claim_push_delivery\(uuid, text, text, uuid\) to service_role;/, `${file} grants it to service_role`);
+    if (file.includes("/upgrades/")) {
+      // A half-applied upgrade must not stay behind if one statement fails.
+      assert.match(sql, /^begin;$/m, `${file} runs in a transaction`);
+      assert.match(sql.trimEnd(), /\ncommit;$/, `${file} commits at the end`);
+    }
+    const match = sql.match(/create or replace function public\.claim_push_delivery\([\s\S]*?\n\$\$;/);
+    assert.ok(match, `${file} defines claim_push_delivery`);
+    return match[0].replace(/\s+/g, " ");
+  });
+  for (const body of bodies) {
+    assert.equal(body, bodies[0]);
+    assert.doesNotMatch(body, /claim_until|interval '2 minutes'/, "no expiring lease");
+    assert.match(body, /on conflict \(user_id, key\) do nothing/);
+  }
+  const old = readFileSync(path.join(root, "supabase/upgrades/2026-12-push-delivery-claims.sql"), "utf8");
+  assert.doesNotMatch(old, /Safe to run again/);
+});
+
+// Majors the toolchain cannot take yet stay out of Dependabot until it catches up.
+test("Dependabot holds back @types/node and eslint majors only", () => {
+  const config = readFileSync(path.join(root, ".github/dependabot.yml"), "utf8");
+  const npm = config.split(/^\s*- package-ecosystem:\s*/m).find((block) => block.startsWith("npm"));
+  for (const name of ['"@types/node"', "eslint"]) {
+    const rule = new RegExp(`- dependency-name: ${name.replace(/[/@]/g, "\\$&")}\\s*\\n\\s*update-types: \\["version-update:semver-major"\\]`);
+    assert.match(npm, rule, `${name} majors ignored`);
+  }
+  assert.equal((npm.match(/- dependency-name:/g) ?? []).length, 2, "nothing else is ignored");
+  // the reason still holds: Node 20 runtime types, eslint 9
+  const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.match(pkg.devDependencies["@types/node"], /^\^20/);
+  assert.match(pkg.devDependencies.eslint, /^\^9/);
+});
+
+// Web Push v4 exposes an ESM API with named exports.
+test("web-push v4 provides the named exports used by the push sender", async () => {
+  const source = readFileSync(path.join(root, "src/lib/server/push.ts"), "utf8");
+  const parsed = ts.createSourceFile("push.ts", source, ts.ScriptTarget.Latest, true);
+  const imports = parsed.statements.filter((statement) =>
+    ts.isImportDeclaration(statement) &&
+    ts.isStringLiteral(statement.moduleSpecifier) &&
+    statement.moduleSpecifier.text === "web-push"
+  );
+  assert.equal(imports.length, 1);
+  const clause = imports[0].importClause;
+  assert.ok(clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings));
+  assert.deepEqual(clause.namedBindings.elements.map((element) => element.name.text).sort(), [
+    "sendNotification",
+    "setVapidDetails",
+  ]);
+
+  const manifest = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.equal(manifest.dependencies["web-push"], "^4.0.0");
+
+  const webPush = await import("web-push");
+  assert.equal(Object.hasOwn(webPush, "default"), false);
+  const { setVapidDetails, sendNotification } = webPush;
+  assert.equal(typeof setVapidDetails, "function");
+  assert.equal(typeof sendNotification, "function");
+
+  // The real library signs a request with the named exports, called the way push.ts calls them.
+  const { publicKey, privateKey } = webPush.generateVAPIDKeys();
+  setVapidDetails("mailto:test@example.com", publicKey, privateKey);
+  const { createECDH, randomBytes } = await import("node:crypto");
+  const browser = createECDH("prime256v1");
+  browser.generateKeys();
+  const request = webPush.generateRequestDetails(
+    { endpoint: "https://fcm.googleapis.com/fcm/send/test", keys: {
+      p256dh: browser.getPublicKey().toString("base64url"), auth: randomBytes(16).toString("base64url"),
+    } },
+    JSON.stringify({ title: "Test" }),
+    { TTL: 3600, timeout: 10_000 },
+  );
+  assert.equal(request.method, "POST");
+  assert.match(request.headers.Authorization, /^vapid t=.+, k=/);
+  assert.equal(request.headers.TTL, 3600);
+});
+
+// One Node major everywhere: Netlify, CI, the desktop build and package.json engines.
+test("Node version is pinned to the same major on Netlify, in CI and in package.json", () => {
+  const read = (file) => readFileSync(path.join(root, file), "utf8");
+  const netlify = read("netlify.toml").match(/^\s*NODE_VERSION\s*=\s*"(\d+)"/m)?.[1];
+  assert.ok(netlify, "netlify.toml pins NODE_VERSION");
+  for (const workflow of [".github/workflows/ci.yml", ".github/workflows/desktop-release.yml"]) {
+    assert.deepEqual([...read(workflow).matchAll(/node-version:\s*(\d+)/g)].map((m) => m[1]), [netlify], workflow);
+  }
+  assert.equal(JSON.parse(read("package.json")).engines.node, `>=${netlify}`);
+  // what the dependencies need must fit the pinned major
+  for (const dep of ["web-push", "@supabase/supabase-js", "camera-controls", "next"]) {
+    const range = JSON.parse(read(`node_modules/${dep}/package.json`)).engines?.node ?? "";
+    // lowest major any "||" branch accepts, e.g. "^20.19.0 || >=22.12.0" -> 20
+    const min = Math.min(...range.split("||").map((part) => Number(part.match(/(\d+)/)?.[1] ?? 0)));
+    assert.ok(min <= Number(netlify), `${dep} needs node ${range}`);
+  }
+});
+
+// Desktop: a committed Cargo.lock whose Tauri crates match the npm packages
+// (the Tauri CLI refuses mismatched major.minor), and a manual workflow run
+// that can never publish a release installed apps would pick up.
+test("desktop build is reproducible and a manual run only creates a draft", () => {
+  const read = (file) => readFileSync(path.join(root, file), "utf8");
+  const lock = read("src-tauri/Cargo.lock");
+  const crate = (name) => lock.match(new RegExp(`\\[\\[package\\]\\]\\nname = "${name}"\\nversion = "(\\d+\\.\\d+)\\.`))?.[1];
+  const pkg = JSON.parse(read("package.json"));
+  const npm = (name) => (pkg.dependencies[name] ?? pkg.devDependencies[name])?.match(/(\d+\.\d+)/)?.[1];
+  assert.equal(crate("tauri"), npm("@tauri-apps/api"), "tauri crate vs @tauri-apps/api");
+  for (const plugin of ["updater", "notification", "process", "autostart", "opener"]) {
+    assert.equal(crate(`tauri-plugin-${plugin}`), npm(`@tauri-apps/plugin-${plugin}`), plugin);
+  }
+  assert.doesNotMatch(read("src-tauri/.gitignore"), /Cargo\.lock/);
+
+  const workflow = read(".github/workflows/desktop-release.yml");
+  assert.match(workflow, /workflow_dispatch/);
+  assert.match(workflow, /releaseDraft: \$\{\{ github\.event_name == 'workflow_dispatch' \}\}/);
+  assert.match(workflow, /tagName: \$\{\{ github\.event_name == 'workflow_dispatch' && format\('desktop-test-\{0\}', github\.run_number\) \|\| github\.ref_name \}\}/);
+});
+
+// eslint-config-next is released together with next; a mismatch lints against the wrong rules.
+test("eslint-config-next is pinned to the same version as next", () => {
+  const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.match(pkg.dependencies.next, /^\d+\.\d+\.\d+$/, "next is pinned exactly");
+  assert.equal(pkg.devDependencies["eslint-config-next"], pkg.dependencies.next);
+  const lock = JSON.parse(readFileSync(path.join(root, "package-lock.json"), "utf8")).packages;
+  assert.equal(lock["node_modules/next"].version, pkg.dependencies.next);
+  assert.equal(lock["node_modules/eslint-config-next"].version, pkg.dependencies.next);
+  assert.equal(lock["node_modules/@next/eslint-plugin-next"].version, pkg.dependencies.next);
+});
+
+// Next 16.5 rewrites AGENTS.md from `next dev` unless both options are off.
+test("next.config keeps Next from rewriting AGENTS.md", () => {
+  const config = readFileSync(path.join(root, "next.config.ts"), "utf8");
+  assert.match(config, /^\s*agentRules:\s*false,/m);
+  assert.match(config, /experimental:\s*\{[^}]*agentUpgrade:\s*false/);
+  const agents = readFileSync(path.join(root, "AGENTS.md"), "utf8");
+  // Without markers Next neither rewrites nor deletes the hand-written hint.
+  assert.doesNotMatch(agents, /nextjs-agent-(rules|upgrade)/, "no Next-managed block");
+  assert.match(agents, /node_modules\/next\/dist\/docs\//, "the Next docs hint stays");
+});
+
+// Review: quick-entry titles keep location words and drop date/time prefixes.
+test("quick-add removes prefixes and treats am as a location word when text follows", () => {
+  const DateAtNoon = class extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 11, 4, 12]));
+    }
+  };
+  const { parseQuickTask } = sourceLoader({}, { Date: DateAtNoon })("src/lib/nlp.ts");
+  for (const [input, title, due, time] of [
+    ["Arzt um 10.05.2027", "Arzt", "2027-05-10", undefined],
+    ["Termin am 9.12 Uhr", "Termin", "2026-12-04", "09:12"],
+    ["Treffen um 14:30", "Treffen", "2026-12-04", "14:30"],
+    ["Arzt am Montag", "Arzt", "2026-12-07", undefined],
+    ["Call 9.30 am", "Call", "2026-12-04", "09:30"],
+    ["Call 9.30 am Bahnhof", "Call am Bahnhof", "2026-12-04", "09:30"],
+    ["Call 12.30 am", "Call", "2026-12-04", "00:30"],
+    ["Call 12.30 am Bahnhof", "Call am Bahnhof", "2026-12-04", "12:30"],
+    ["Call 2.30 pm outside", "Call outside", "2026-12-04", "14:30"],
+  ]) {
+    assert.deepEqual({ ...parseQuickTask(input) }, { title, due, time }, input);
+  }
+});
+
+// Review: a fast device clock is capped at now + 5 minutes, so it cannot win every later merge or keep tombstones forever.
+test("vault caps timestamps from a fast clock at now + 5 minutes, on disk too", async () => {
+  let now = Date.parse("2026-12-04T12:00:00Z");
+  const load = sourceLoader({}, {
+    Date: class extends Date { static now() { return now; } },
+    localStorage: storage(),
+  });
+  const crypto = load("src/lib/crypto.ts");
+  const { mergeVaultConflicts, pruneVaultTombstones, queueVaultConflict } = load("src/lib/vaultConflicts.ts");
+  const iso = (ms) => new Date(ms).toISOString();
+  const future = "2099-01-01T00:00:00.000Z";
+  const capped = iso(now + 5 * 60_000);
+  const merge = async (local, remote) => {
+    const raw = crypto.saveVaultBlob(await encryptVaultRecords({ crypto }, local), crypto.readVaultBlob());
+    queueVaultConflict(JSON.stringify(await encryptVaultRecords({ crypto }, remote)));
+    assert.equal((await mergeVaultConflicts(vaultTestPass, local, raw)).status, "mergedConflict");
+    return readVaultRecords({ crypto });
+  };
+
+  // a device whose clock runs ahead changes a password: the change itself is kept...
+  const older = { ...vaultTestEntry("pw", "old password"), updatedAt: iso(now - 3_600_000) };
+  const fast = { ...vaultTestEntry("pw", "new password"), updatedAt: future };
+  let saved = await merge([older, { id: "gone", deletedAt: iso(now - 1000) }], [fast, { id: "gone", deletedAt: future }]);
+  // ...but saved with the capped time, tombstones included
+  assert.deepEqual(saved, [{ ...fast, updatedAt: capped }, { id: "gone", deletedAt: capped }]);
+
+  // ten minutes later a real edit on another device beats it instead of losing for months
+  now += 10 * 60_000;
+  const later = { ...vaultTestEntry("pw", "later password"), updatedAt: iso(now) };
+  saved = await merge(saved, [later]);
+  assert.deepEqual(saved[0], later);
+
+  // equal capped times: the local record stays (ties favor local)
+  const tieLocal = { ...vaultTestEntry("tie", "local"), updatedAt: future };
+  saved = await merge([tieLocal], [{ ...tieLocal, secret: "remote", updatedAt: "2100-01-01T00:00:00.000Z" }]);
+  assert.equal(saved[0].secret, "local");
+
+  // a future-dated tombstone still expires 90 days after its capped time
+  const tomb = [{ id: "gone", deletedAt: capped }];
+  now = Date.parse(capped) + 90 * 86_400_000;
+  assert.equal(pruneVaultTombstones(tomb).length, 1);
+  now++;
+  assert.equal(pruneVaultTombstones(tomb).length, 0);
+});
+
+// Review: large family inboxes drain in durable batches and read past the Supabase row cap.
+test("family inbox imports and acknowledges all 1200 tasks exactly once across a retry", async (t) => {
+  const inbox = Array.from({ length: 1200 }, (_, i) => ({ id: "family-" + i, title: "Task " + i }));
+  const f = syncFixture({ inbox });
+  const confirmed = [];
+  let retry = true;
+  f.setAcknowledge(async (ids) => {
+    const { tasks, importedInboxIds } = JSON.parse(f.localStorage.getItem("ember-os")).state;
+    assert.ok(ids.length <= 200);
+    assert.ok(Object.keys(importedInboxIds).length <= 500);
+    const saved = new Set(tasks.map((task) => task.sharedId));
+    assert.ok(ids.every((id) => saved.has(id) && importedInboxIds[id]));
+    if (retry && confirmed.length > 0) {
+      retry = false;
+      throw new Error("temporary failure");
+    }
+    confirmed.push(...ids);
+  });
+  t.after(f.setup());
+  await f.run(0);
+  assert.ok(confirmed.length > 0 && confirmed.length < inbox.length);
+  await f.api.cloudSyncNow();
+  await f.api.cloudSyncNow();
+  const expected = new Set(inbox.map((row) => row.id));
+  assert.equal(confirmed.length, inbox.length);
+  assert.deepEqual(new Set(confirmed), expected);
+  assert.equal(f.state.tasks.length, inbox.length);
+  assert.deepEqual(new Set(f.state.tasks.map((task) => task.sharedId)), expected);
+  assert.deepEqual(Object.keys(f.state.importedInboxIds), []);
+});
+
+test("family inbox paginates beyond 1000 rows and batches account-scoped deletes", async () => {
+  const rows = Array.from({ length: 1200 }, (_, i) => ({ id: String(i).padStart(4, "0") }));
+  const removed = [];
+  const pages = [];
+  let live = rows;
+  const eq = (column, value) => assert.deepEqual([column, value], ["user_id", "owner"]);
+  const sb = {
+    from(table) {
+      assert.equal(table, "task_inbox");
+      return {
+        select: () => {
+          let cursor = "";
+          const query = {
+            eq: (column, value) => { eq(column, value); return query; },
+            order: (column) => { assert.equal(column, "id"); return query; },
+            gt: (column, id) => { assert.equal(column, "id"); cursor = id; return query; },
+            range: async (start, end) => {
+              const data = live.filter((row) => row.id > cursor).slice(start, Math.min(end + 1, start + 1000));
+              pages.push(data.length);
+              // Another device acknowledges some of the earlier rows between reads.
+              if (pages.length === 1) live = rows.slice(50);
+              return { data, error: null };
+            },
+          };
+          return query;
+        },
+        delete: () => ({
+          eq: (column, value) => {
+            eq(column, value);
+            return { in: async (field, ids) => {
+              assert.equal(field, "id");
+              assert.ok(ids.length <= 100);
+              removed.push(...ids);
+              return { error: null };
+            } };
+          },
+        }),
+      };
+    },
+  };
+  const load = sourceLoader({ "@supabase/supabase-js": { createClient: () => sb } }, { process: { env: supabaseEnv } });
+  const { readInboxTasks, acknowledgeInboxTasks } = load("src/lib/cloud.ts");
+  const pending = Array.from(await readInboxTasks("owner"));
+  assert.deepEqual(pending, rows);
+  assert.ok(pages.length > 1);
+
+  const ids = pending.map((row) => row.id);
+  await acknowledgeInboxTasks("owner", ids, () => true);
+  assert.deepEqual(removed, ids);
+  removed.length = 0;
+  await acknowledgeInboxTasks("owner", ids, () => removed.length === 0);
+  assert.ok(removed.length > 0 && removed.length <= 100);
+});
+
+// Review: AI probes reflect auth configuration as well as provider keys.
+test("AI and nutrition GET probes report environments where POST is configured", async () => {
+  const production = { NODE_ENV: "production", ANTHROPIC_API_KEY: "test-key" };
+  const scenarios = [
+    ["partial Supabase", { ...production, NEXT_PUBLIC_SUPABASE_URL: supabaseEnv.NEXT_PUBLIC_SUPABASE_URL }, false],
+    ["disabled in production", production, false],
+    ["disabled in development", { ...production, NODE_ENV: "development" }, true],
+    ["missing service key", { ...production, ...supabaseEnv }, false],
+    ["configured in production", { ...production, ...supabaseEnv, SUPABASE_SERVICE_ROLE_KEY: "service" }, true],
+    ["missing provider", { NODE_ENV: "development" }, false],
+  ];
+  for (const [name, env, configured] of scenarios) {
+    const load = sourceLoader({
+      "server-only": {},
+      "next/server": { NextResponse: Response },
+      "@anthropic-ai/sdk": {},
+      "@supabase/supabase-js": { createClient: () => assert.fail("GET must not contact Supabase") },
+    }, { process: { env } });
+    for (const file of ["src/app/api/ai/route.ts", "src/app/api/ai/nutrition/route.ts"]) {
+      assert.deepEqual(await (await load(file).GET()).json(), { configured }, name + ": " + file);
+    }
+  }
+});
+
+// Review: env discovery includes variables accessed through named configuration arrays.
+test("env scan finds string literals in *_ENV arrays without mistaking arbitrary lists for env names", () => {
+  const source = [
+    'export const BANK_ENV = ["BANK_ONLY", /* credentials */',
+    "  'SHARED_SECRET',",
+    "] as const;",
+    "const GOOGLE_ENV: string[] = ['GOOGLE_ONLY'];",
+    "const OTHER_ENV = ([",
+    '  "OTHER_ONLY",',
+    "] satisfies string[]);",
+    'const ENV_LABELS = ["IGNORED"];',
+    'BANK_ENV.map((name) => process.env[name]);',
+  ].join("\n");
+  assert.deepEqual(envArrayNames("fixture.ts", source), ["BANK_ONLY", "SHARED_SECRET", "GOOGLE_ONLY", "OTHER_ONLY"]);
+});
+
+// Review: iCloud compose uses IMAP for drafts and SMTP for delivery.
+test("iCloud composes drafts and sends mail with the account address and surfaces transport failures", async () => {
+  const session = { email: "sender@icloud.test", password: "app-password" };
+  const input = { to: "recipient@example.test", subject: "Hello", body: "Mail text" };
+  const expected = { from: session.email, to: input.to, subject: input.subject, text: input.body };
+  const raw = Buffer.from("composed message");
+  const composed = [], sent = [], appended = [];
+  let logouts = 0;
+  let appendResult = { destination: "Drafts" };
+  let appendFailure, smtpFailure;
+  const assertAuth = ({ auth }) => assert.deepEqual({ ...auth }, { user: session.email, pass: session.password });
+  const load = sourceLoader({
+    "server-only": {},
+    "next/server": { NextResponse: Response },
+    "./session": { readSession: async () => session },
+    imapflow: { ImapFlow: class {
+      constructor(options) {
+        assert.equal(options.host, "imap.mail.me.com");
+        assertAuth(options);
+      }
+      async connect() {}
+      async append(folder, message, flags) {
+        appended.push({ folder, message, flags: Array.from(flags) });
+        if (appendFailure) throw appendFailure;
+        return appendResult;
+      }
+      async logout() { logouts++; }
+    } },
+    mailparser: {},
+    "nodemailer/lib/mail-composer": { default: class {
+      constructor({ from, to, subject, text }) { composed.push({ from, to, subject, text }); }
+      compile() { return { build: async () => raw }; }
+    } },
+    nodemailer: { default: { createTransport: (options) => {
+      assert.equal(options.host, "smtp.mail.me.com");
+      assertAuth(options);
+      return { sendMail: async ({ from, to, subject, text }) => {
+        sent.push({ from, to, subject, text });
+        if (smtpFailure) throw smtpFailure;
+      } };
+    } } },
+  }, { console: { error() {} } });
+  const { sendICloud } = load("src/lib/server/icloud.ts");
+  const { POST } = load("src/app/api/icloud/mail/send/route.ts");
+  await sendICloud(input, true);
+  assert.deepEqual(composed, [expected]);
+  assert.deepEqual(appended, [{ folder: "Drafts", message: raw, flags: ["\\Seen", "\\Draft"] }]);
+  assert.equal(logouts, 1);
+  assert.deepEqual(sent, []);
+
+  await sendICloud(input, false);
+  assert.deepEqual(sent, [expected]);
+  assert.equal(appended.length, 1);
+
+  appendResult = false;
+  const skippedDraft = await POST(post({ input, draft: true }));
+  assert.equal(skippedDraft.status, 502);
+  assert.deepEqual(await skippedDraft.json(), { error: "iCloud could not save the draft" });
+
+  appendFailure = new Error("mailbox unavailable");
+  const rejectedDraft = await POST(post({ input, draft: true }));
+  assert.equal(rejectedDraft.status, 502);
+  assert.equal((await rejectedDraft.json()).error, "icloud_error");
+  assert.equal(logouts, 3);
+
+  smtpFailure = new Error("message rejected");
+  const rejectedSend = await POST(post({ input }));
+  assert.equal(rejectedSend.status, 502);
+  assert.match((await rejectedSend.json()).error, /iCloud SMTP rejected the message:.*message rejected/);
+});
+
+// Review: AM/PM suffixes and import notifications after a partial inbox drain.
+test("quick-add recognizes attached AM/PM before trailing title words", () => {
+  const { parseQuickTask } = sourceLoader()("src/lib/nlp.ts");
+  for (const [input, time, title] of [
+    ["Call 10am with Bob", "10:00", "Call with Bob"],
+    ["Standup 9:30am daily", "09:30", "Standup daily"],
+    ["Call 9.30 am Bahnhof", "09:30", "Call am Bahnhof"],
+    ["Gym 7 am", "07:00", "Gym"],
+    ["Gym 7pm daily", "19:00", "Gym daily"],
+    ["Gym 7 pm daily", "19:00", "Gym daily"],
+  ]) {
+    const task = parseQuickTask(input);
+    assert.equal(task?.time, time, input);
+    assert.equal(task?.title, title, input);
+  }
+});
+
+test("family inbox reports the confirmed batch when a later receipt is missing", async (t) => {
+  const inbox = Array.from({ length: 201 }, (_, i) => ({ id: "family-" + i, title: "Task " + i }));
+  const toasts = [];
+  const f = syncFixture({ inbox, toast: (message) => toasts.push(message) });
+  const { storage: persistedStorage } = f.useEmber.persist.getOptions();
+  f.useEmber.persist.setOptions({
+    storage: {
+      ...persistedStorage,
+      getItem(name) {
+        const stored = persistedStorage.getItem(name);
+        if (stored && f.acknowledgements.length) {
+          delete stored.state.importedInboxIds[inbox.at(-1).id];
+        }
+        return stored;
+      },
+    },
+  });
+
+  t.after(f.setup());
+  await f.run(0);
+  assert.deepEqual(f.acknowledgements.map((ids) => ids.length), [200]);
+  assert.deepEqual(toasts, ["200 neue Aufgaben von der Familie"]);
+});
+
+// Cloud sync audit 1: a legacy timestamp identifies no account.
+test("a legacy stamp newer than this account's cloud row never uploads the local data there", async (t) => {
+  // account A synced here at 13:00; account B (cloud row from 12:01) signs in
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  f.useEmber.setState({ tasks: [{ id: "a", title: "Private A" }] });
+  const row = remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] });
+  f.setRemote("user", row);
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.cloudSyncNow();
+  await f.run(2500);
+  // clean local data: B's cloud replaces it, nothing of A goes up
+  assert.ok(f.uploads.every((upload) => upload.data.tasks.every((task) => task.id !== "a")), "A's task never uploaded");
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["b"]);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.ok(f.uploads.every((upload) => upload.previous === row.updated_at), "only B's own row is written");
+});
+
+test("pending legacy edits facing an older cloud row wait for the account question", async (t) => {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  f.localStorage.setItem(f.cloud.SYNC_DIRTY_KEY, "1");
+  f.useEmber.setState({ tasks: [{ id: "a", title: "Private A" }] });
+  f.setRemote("user", remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] }));
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.cloudSyncNow();
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), null);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: null, accountId: "user", hasCloudData: true, canMerge: true,
+  });
+});
+
+test("an empty legacy store loads the cloud even when the old sync stamp is newer", async (t) => {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  const row = remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] });
+  f.setRemote("user", row);
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, null);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.equal(f.localStorage.getItem(f.cloud.LAST_SYNC_KEY), row.updated_at);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["b"]);
+  assert.equal(f.uploads.length, 0);
+});
+
+// Cloud sync audit 3: observe edits before the Supabase import resolves.
+test("edits during the Supabase import merge with the first newer cloud snapshot", async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  const f = syncFixture({ family: false, clientReady: promise });
+  f.localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "user");
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T10:00:00Z");
+  t.after(f.setup());
+  await f.run(0);
+  f.change();
+  await f.run(2500);
+  assert.deepEqual(f.counters(), { pulls: 0, claims: 0, pushes: 0 });
+  const row = remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "remote", title: "Remote edit" }] });
+  f.setRemote("user", row);
+  resolve();
+  await f.run(0);
+  const titles = ["Local edit", "Remote edit"];
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.title).sort(), titles);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  await f.run(2500);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].previous, row.updated_at);
+  assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.title).sort(), titles);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+});
+
+// Audit 12: IndexedDB transaction aborts and connection lifetime.
+function idbFixture(event, startTransaction = () => {}) {
+  const connections = [];
+  const indexedDB = {
+    open(name) {
+      const db = {
+        name,
+        closed: false,
+        close() { this.closed = true; },
+        transaction() {
+          startTransaction(db);
+          const store = { put() {}, delete() {}, get: () => ({}), getAll: () => ({}) };
+          const tx = { objectStore: () => store, error: null };
+          queueMicrotask(() => tx[event]?.());
+          return tx;
+        },
+      };
+      connections.push(db);
+      const request = { result: db };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  };
+  const load = sourceLoader({}, { indexedDB, DOMException });
+  return { connections, files: load("src/lib/idb.ts"), media: load("src/lib/vaultMedia.ts") };
+}
+
+test("IndexedDB abort alone rejects all blob and media operations", async () => {
+  const { files, media } = idbFixture("onabort");
+  const operations = [
+    files.putBlob("a", new Blob()), files.getBlob("a"), files.deleteBlob("a"),
+    media.putMedia({ id: "b" }, new ArrayBuffer(0)), media.listMedia(),
+    media.getCipher("b"), media.deleteMedia("b"),
+  ];
+  await Promise.race([
+    Promise.all(operations.map((operation) => assert.rejects(operation, { name: "AbortError" }))),
+    new Promise((_, reject) => setImmediate(() => reject(new Error("Pending after abort")))),
+  ]);
+});
+
+test("IndexedDB reuses each connection until versionchange or close", async () => {
+  const { files, media, connections } = idbFixture("oncomplete");
+  await files.putBlob("a", new Blob());
+  await files.deleteBlob("a");
+  await media.putMedia({ id: "b" }, new ArrayBuffer(0));
+  await media.deleteMedia("b");
+  assert.deepEqual(connections.map((db) => db.name), ["ember-files", "ember-vault-media"]);
+  connections[0].onversionchange();
+  assert.equal(connections[0].closed, true);
+  connections[1].onclose();
+  await Promise.all([files.deleteBlob("a"), files.deleteBlob("b"), media.deleteMedia("b")]);
+  assert.equal(connections.length, 4);
+});
+
+// Audit 9: concurrent Finanzguru imports must converge across devices.
+test("cloud merge counts each Finanzguru occurrence once across independent stores", () => {
+  const { parseImport } = sourceLoader()("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const table = [
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["02.11.2026", "-9,99", "Premium"],
+  ];
+  function device(importBatch) {
+    const { useEmber } = sourceLoader({}, { window: {} })("src/lib/store.ts");
+    const { rows } = parseImport(table);
+    assert.equal(useEmber.getState().importTxns(rows.map((row) => ({ ...row, importBatch }))), 3);
+    return { txns: useEmber.getState().txns };
+  }
+  const a = device("batch-a");
+  const b = device("batch-b");
+  for (const base of [undefined, { txns: [] }]) {
+    const merged = mergeCloudData(a, b, base);
+    assert.equal(merged.txns.length, 3);
+    assert.equal(merged.txns.filter((row) => row.amount === 3.2).length, 2);
+    assert.deepEqual(merged, mergeCloudData(b, a, base));
+    assert.deepEqual(merged, mergeCloudData(merged, merged, base));
+    assert.deepEqual(merged, mergeCloudData(merged, b, base));
+    for (const [i, row] of merged.txns.entries()) {
+      assert.equal(row.importKey, a.txns[i].importKey);
+      assert.equal(row.id, [a.txns[i].id, b.txns[i].id].sort()[0]);
+    }
+  }
+});
+
+test("cloud merge keeps newer import data, manual IDs and baseline deletions", () => {
+  const { mergeCloudData } = sourceLoader()("src/lib/cloudMerge.ts");
+  const manual = { id: "fg:a:1", amount: 5 };
+  const old = { id: "a", importKey: "fg:a:1", note: "old" };
+  const fresh = { ...old, id: "b", note: "new" };
+  const a = { txns: [old, manual] };
+  const b = { txns: [fresh, manual] };
+  for (const merged of [mergeCloudData(a, b, a), mergeCloudData(b, a, a)]) {
+    assert.deepEqual(structuredClone(merged.txns), [{ ...fresh, id: "a" }, manual]);
+  }
+  const deleted = { txns: [manual] };
+  const extended = { txns: [...a.txns, { ...manual, id: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(deleted, extended, a).txns), extended.txns.slice(1));
+});
+
+// Audit 4: malformed family repeat rules must never hang or spawn another task.
+test("invalid rules stay one-off through inbox import, completion and direct scheduling", async (t) => {
+  const monthly = (fields) => ({ freq: "monthly", interval: 1, monthly: fields });
+  const daily = { freq: "daily", interval: 1 };
+  const invalid = [
+    false, "daily", [], {}, { interval: 1 }, { ...daily, freq: "constructor" },
+    ...[0, -1, 0.5, NaN, Infinity, "2"].map((interval) => ({ ...daily, interval })),
+    ...["2", [7], [-1], [1.5], ["2"], [null]].map((weekdays) => ({ freq: "weekly", interval: 1, weekdays })),
+    monthly({}), monthly({ mode: "other" }), monthly({ mode: "weekday", weekday: 2 }),
+    ...[0, 32, "1"].map((day) => monthly({ mode: "day", day })),
+    ...[0, 5, "1"].map((nth) => monthly({ mode: "weekday", nth, weekday: 2 })),
+    ...[undefined, 7, -1, "2", null, 2.5].map((weekday) => monthly({ mode: "weekday", nth: 1, weekday })),
+    monthly({ mode: "weekday", nth: -1, weekday: 7 }),
+    ...[null, "forever", {}, { kind: "count", count: 0 }, { kind: "count", count: "2" },
+      { kind: "until" }, { kind: "until", date: "2027-02-29" }].map((end) => ({ ...daily, end })),
+  ];
+  const due = "2027-01-01";
+  const inbox = invalid.map((repeat, i) => ({ id: "bad-" + i, title: "Bad", due, recurrence: "daily", repeat }));
+  const valid = monthly({ mode: "weekday", nth: -1, weekday: 5 });
+  inbox.push({ id: "good", title: "Good", due, repeat: valid });
+  const f = syncFixture({ inbox });
+  t.after(f.setup());
+  await f.run(0);
+  const { nextOccurrence, ruleForTask } = sourceLoader()("src/lib/recurrence.ts");
+  assert.equal(f.state.tasks.length, inbox.length);
+  for (const task of f.state.tasks) {
+    if (task.sharedId !== "good") {
+      assert.equal(task.repeat, undefined);
+      assert.equal(task.recurrence, "none");
+    }
+    f.state.updateTask(task.id, { status: "done" });
+  }
+  const pending = f.state.tasks.filter((task) => task.status === "todo");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].due, "2027-02-26");
+  for (const repeat of invalid) {
+    assert.equal(ruleForTask({ repeat }).freq, "none");
+    assert.equal(vm.runInNewContext("nextOccurrence(repeat, due)", { nextOccurrence, repeat, due }, { timeout: 500 }), null);
+  }
+  assert.equal(nextOccurrence(monthly({ mode: "weekday", nth: 4, weekday: 0 }), due).date, "2027-02-28");
+  assert.equal(nextOccurrence({ freq: "weekly", interval: 1, weekdays: [0, 6] }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ ...daily, end: { kind: "until", date: "2028-02-29" } }, "2028-02-28").date, "2028-02-29");
+  // older rules without an interval and long intervals from the picker keep repeating
+  assert.equal(nextOccurrence({ freq: "daily" }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: null }, due).date, "2027-01-02");
+  assert.equal(nextOccurrence({ freq: "daily", interval: 400 }, due).date, "2028-02-05");
+  // numbers older pickers stored are rounded down and capped, not dropped
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1500 } }).interval, 999);
+  assert.deepEqual(ruleForTask({ repeat: { ...daily, interval: 1.5 } }).interval, 1);
+  assert.equal(JSON.stringify(ruleForTask({ repeat: { ...daily, end: { kind: "count", count: 2.5 } } }).end), '{"kind":"count","count":2}');
+});
+
+test("family RPC guards repeat JSON identically on fresh installs and upgrades", () => {
+  const definition = (file) => readFileSync(file, "utf8")
+    .match(/create or replace function public\.inbox_add_task\([\s\S]*?\$\$;/)[0];
+  const rpc = definition("supabase/schema.sql");
+  assert.equal(definition("supabase/family.sql"), rpc);
+  assert.equal(definition("supabase/upgrades/2026-12-inbox-repeat.sql"), rpc);
+  assert.match(rpc, /jsonb_typeof\(task_repeat\) <> 'object'/);
+  assert.match(rpc, /octet_length\(task_repeat::text\) > 2048/);
+  assert.match(rpc, /coalesce\(task_repeat ->> 'freq', ''\) not in/);
+  assert.match(rpc, /task_repeat := null;\s+task_recurrence := 'none';/);
+});
+
+// Every rule the repeat picker can save must survive sanitizeRepeatRule, so a
+// repeat never disappears silently when the task is saved or reopened.
+test("every rule the repeat picker can save passes sanitizeRepeatRule", () => {
+  const { sanitizeRepeatRule, clampRepeatNumber, repeatRuleComplete, REPEAT_MAX } = sourceLoader()("src/lib/recurrence.ts");
+  const picker = readFileSync(path.join(root, "src/components/tasks/RepeatPicker.tsx"), "utf8");
+  // the picker stores typed numbers only through clampRepeatNumber
+  assert.equal((picker.match(/clampRepeatNumber\(e\.target\.value\)/g) ?? []).length, 2);
+  assert.doesNotMatch(picker, /Number\(e\.target\.value\) \|\| 1/);
+  const freqs = [...picker.matchAll(/\{ value: "(\w+)", en:/g)].map((m) => m[1]);
+  assert.equal(freqs.length, 8);
+  // whatever someone types into "every" / "after … times"
+  const typed = ["", "0", "-3", "1", "1.5", "7", "999", "1000", "1500", "1e9", "abc", "  "];
+  for (const raw of typed) {
+    const n = clampRepeatNumber(raw);
+    assert.ok(Number.isInteger(n) && n >= 1 && n <= REPEAT_MAX, `${JSON.stringify(raw)} -> ${n}`);
+  }
+  const monthly = [undefined, { mode: "day" }, ...[1, 2, 3, 4, -1].flatMap((nth) => [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ mode: "weekday", nth, weekday })))];
+  const weekdays = [undefined, [], [1], [0, 6], [0, 1, 2, 3, 4, 5, 6]];
+  const ends = [undefined, { kind: "forever" }, { kind: "until", date: "" }, { kind: "until", date: "2027-12-31" },
+    ...typed.map((raw) => ({ kind: "count", count: clampRepeatNumber(raw) }))];
+  let checked = 0;
+  for (const freq of freqs) for (const raw of typed) for (const end of ends) {
+    const variants = freq === "weekly" ? weekdays.map((w) => ({ weekdays: w }))
+      : freq === "monthly" ? monthly.map((m) => ({ monthly: m })) : [{}];
+    for (const extra of variants) {
+      const rule = { freq, interval: clampRepeatNumber(raw), end, ...extra };
+      if (freq === "none") continue; // saved as "no repeat", never stored as a rule
+      if (!repeatRuleComplete(rule)) {
+        // "until" without a date: the save buttons stay disabled
+        assert.equal(rule.end.kind, "until");
+        assert.equal(rule.end.date, "");
+        continue;
+      }
+      const clean = sanitizeRepeatRule(rule);
+      assert.ok(clean, JSON.stringify(rule));
+      assert.equal(clean.interval, rule.interval);
+      checked++;
+    }
+  }
+  assert.ok(checked > 1000);
+  // both save paths check the rule and block "until" without a date instead of dropping it
+  for (const file of ["src/app/tasks/page.tsx", "src/app/add/[token]/page.tsx"]) {
+    const source = readFileSync(path.join(root, file), "utf8");
+    assert.match(source, /sanitizeRepeatRule\(repeat\)/, file);
+    assert.match(source, /repeatRuleComplete/, file);
+    assert.doesNotMatch(source, /repeat\.freq === "none" \? (undefined|null) : repeat,/, file);
+  }
+});
+
+// Push cron: isolate bad user data and read all subscriptions and reminder states.
+test("push cron: invalid timezone uses UTC without logging private data", async () => {
+  const cron = pushCronFixture();
+  Object.assign(cron.devices[0], { user_id: "12345678-private", tz: "Invalid/private" });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1, sent: 1, failed: 0 });
+  assert.equal(cron.warnings.length, 1);
+  assert.match(cron.warnings.flat().join(" "), /UTC/);
+  assert.doesNotMatch(JSON.stringify(cron.warnings), /private|googleapis|secret/);
+});
+
+test("push cron: broken tasks and invalid timezone do not block the next user", async () => {
+  const cron = pushCronFixture({ endpoints: ["first", "second"] });
+  Object.assign(cron.devices[0], { user_id: "12345678-private", tz: "Invalid/private" });
+  cron.states.set(cron.devices[0].user_id, { tasks: [null] });
+  assert.deepEqual(await cron.run(), { status: 200, users: 2, sent: 1, failed: 1 });
+  assert.equal(cron.errors.length, 1);
+  assert.doesNotMatch(JSON.stringify(cron.errors), /private|googleapis|secret/);
+  assert.deepEqual(cron.deliveries, [cron.devices[1].endpoint]);
+});
+
+test("push cron: os_state query errors fail the run", async () => {
+  const cron = pushCronFixture({ stateError: { message: "state unavailable" } });
+  const result = await cron.run();
+  assert.equal(result.status, 500);
+  assert.ok(result.error);
+  assert.equal(cron.deliveries.length, 0);
+});
+
+test("push cron: reads past 1000 subscriptions and batches state queries", async () => {
+  const cron = pushCronFixture({ endpoints: Array.from({ length: 1001 }, (_, i) => String(i)) });
+  cron.devices.forEach((device, i) => { device.user_id = `user-${i}`; });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1001, sent: 1001, failed: 0 });
+  assert.deepEqual(cron.pages, [undefined, cron.devices.map((d) => d.endpoint).sort()[999]]);
+  assert.deepEqual(cron.batches, [...Array(10).fill(100), 1]);
+  assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint).sort());
+});
+
+test("push cron: deleting an earlier subscription between pages skips no device", async () => {
+  const cron = pushCronFixture({
+    endpoints: Array.from({ length: 2001 }, (_, i) => String(i).padStart(4, "0")),
+    beforePage(index, subscriptions) {
+      if (index === 1) subscriptions.shift();
+    },
+  });
+  assert.deepEqual(await cron.run(), { status: 200, users: 1, sent: 2001, failed: 0 });
+  assert.deepEqual(cron.pages, [undefined, cron.devices[999].endpoint, cron.devices[1999].endpoint]);
+  assert.deepEqual(cron.deliveries.sort(), cron.devices.map((d) => d.endpoint));
+});
+
+test("push cron: logs only the failure count and truncated IDs once across batches", async () => {
+  const cron = pushCronFixture({ endpoints: Array.from({ length: 101 }, (_, i) => String(i).padStart(3, "0")) });
+  cron.devices.forEach((device, i) => { device.user_id = String(i).padStart(8, "0") + "-private"; });
+  for (const i of [0, 100]) {
+    cron.states.set(cron.devices[i].user_id, { tasks: [{ title: "private content" }, null] });
+  }
+  assert.deepEqual(await cron.run(), { status: 200, users: 101, sent: 99, failed: 2 });
+  assert.deepEqual(cron.errors, [["[push] user processing failed", 2, "00000000, 00000100"]]);
+});
+
+test("push cron: a device without a stored zone still uses Europe/Berlin", async () => {
+  const cron = pushCronFixture();
+  cron.advance(14 * 60 + 30); // Dec 4, 23:30 UTC = Dec 5, 00:30 in Berlin
+  Object.assign(cron.task, { due: "2026-12-05", time: "00:30" });
+  cron.devices[0].tz = "";
+  const result = await cron.run();
+  assert.equal(result.status, 200);
+  assert.equal(result.failed, 0);
+  assert.deepEqual(cron.deliveries, [cron.devices[0].endpoint]);
+  assert.equal(cron.warnings.length, 0, "no invalid-zone fallback for a missing zone");
+});
+
+test("IndexedDB reopens a stale cached connection once for blobs and ciphertext", async () => {
+  for (const access of [
+    ({ files }) => files.putBlob("a", new Blob()),
+    ({ media }) => media.getCipher("b"),
+  ]) {
+    const fixture = idbFixture("oncomplete");
+    await access(fixture);
+    const [stale] = fixture.connections;
+    stale.transaction = () => { throw new DOMException("Closed", "InvalidStateError"); };
+    await access(fixture);
+    assert.equal(fixture.connections.length, 2);
+    assert.equal(stale.closed, true);
+    assert.equal(fixture.connections[1].name, stale.name);
+  }
+});
+
+test("IndexedDB propagates the second transaction start error without another retry", async () => {
+  const errors = [new DOMException("Closed", "InvalidStateError"), new Error("Retry failed")];
+  let attempts = 0;
+  const { files, connections } = idbFixture("oncomplete", () => {
+    if (attempts < errors.length) throw errors[attempts++];
+  });
+  await assert.rejects(files.putBlob("a", new Blob()), (error) => error === errors[1]);
+  assert.equal(connections.length, 2);
+});
+
+test("IndexedDB reopens after close and ignores late events from the old connection", async () => {
+  const { files, connections } = idbFixture("oncomplete");
+  await files.getBlob("a");
+  const [old] = connections;
+  old.onclose();
+  await files.getBlob("a");
+  assert.equal(connections.length, 2);
+  old.onversionchange();
+  old.onclose();
+  await files.getBlob("a");
+  assert.equal(connections.length, 2);
+});
+
+test("IndexedDB never retries a throwing transaction callback", async () => {
+  const { files, connections } = idbFixture("oncomplete");
+  const transaction = files.createDatabase("test", () => {});
+  let calls = 0;
+  const failure = new DOMException("Callback failed", "InvalidStateError");
+  await assert.rejects(transaction("store", "readwrite", () => {
+    calls++;
+    throw failure;
+  }), (error) => error === failure);
+  assert.equal(calls, 1);
+  assert.equal(connections.length, 1);
+});
+
+// A missing store leaves the shared IndexedDB connection usable.
+test("IndexedDB propagates NotFoundError without closing or retrying", async () => {
+  const failure = new DOMException("Unknown store", "NotFoundError");
+  const attempts = [];
+  const { files, connections } = idbFixture("oncomplete", (db) => {
+    attempts.push(db);
+    if (attempts.length === 2) throw failure;
+  });
+  const transaction = files.createDatabase("test", () => {});
+  const read = (store) => transaction(store, "readonly", () => {});
+  await read("store");
+  const [original] = connections;
+
+  await assert.rejects(read("missing"), (error) => error === failure);
+  assert.equal(original.closed, false);
+  assert.equal(connections.length, 1);
+  assert.equal(attempts.length, 2);
+
+  await read("store");
+  assert.equal(attempts[2], original);
+  assert.equal(connections.length, 1);
+});
+
+// Legacy imports can already be duplicated on both sides of a completed sync.
+test("identical Finanzguru snapshots are repaired on load and uploaded once at the same sync timestamp", async (t) => {
+  const localStorage = storage();
+  const winner = { id: "a", importKey: "fg:coffee:1", importBatch: "first", amount: 3.2 };
+  const txns = [{ ...winner, id: "z", importBatch: "second" }, winner, { ...winner, id: "m" }];
+  localStorage.setItem("ember-os", JSON.stringify({ version: 3, state: { txns } }));
+  const f = syncFixture({ family: false, localStorage });
+  const row = remoteRow({ ...f.cloud.collectCloudData(), txns });
+  f.setRemote("user", row);
+  localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "user");
+  localStorage.setItem(f.cloud.LAST_SYNC_KEY, row.updated_at);
+  assert.deepEqual(structuredClone(f.state.txns), [winner], "offline hydration");
+  assert.deepEqual(JSON.parse(localStorage.getItem("ember-os")).state.txns, [winner]);
+
+  const stop = f.setup();
+  await f.run(0);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  await f.run(2500);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].previous, row.updated_at);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+  assert.equal(localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  stop();
+
+  // Force a fresh pull of the actual uploaded row, without a timestamp shortcut.
+  localStorage.removeItem(f.cloud.LAST_SYNC_KEY);
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  assert.equal(f.uploads.length, 1);
+});
+
+test("clean devices repair duplicate imports on account adoption and realtime pulls", async (t) => {
+  const f = syncFixture({ family: false });
+  const winner = { id: "a", importKey: "fg:coffee:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [winner, { ...winner, id: "z" }] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [winner]);
+
+  f.emitRemote("user", remoteRow(data, "2026-11-02T12:02:00Z"));
+  assert.deepEqual(structuredClone(f.state.txns), [winner]);
+  await f.run(2500);
+  assert.equal(f.uploads.length, 2);
+  assert.deepEqual(structuredClone(f.uploads[1].data.txns), [winner]);
+});
+
+test("import cleanup preserves genuine repeated rows and manual transactions and is idempotent", () => {
+  const load = sourceLoader();
+  const { parseImport } = load("src/lib/finance/finanzguru.ts");
+  const { mergeCloudData, cleanCloudImports } = load("src/lib/cloudMerge.ts");
+  const { rows } = parseImport([
+    ["Buchungstag", "Betrag", "Verwendungszweck"],
+    ["01.11.2026", "-3,20", "Café"],
+    ["01.11.2026", "-3,20", "Café"],
+  ]);
+  const first = { ...rows[0], id: "a" };
+  const second = { ...rows[1], id: "b" };
+  assert.notEqual(first.importKey, second.importKey);
+  const manual = { id: first.importKey, amount: 3.2, note: "Café" };
+  const expected = [first, manual, second, { ...manual, id: "manual-2" }];
+  const data = { txns: [...expected, { ...first, id: "z", note: "duplicate" }] };
+  const merged = mergeCloudData(data, structuredClone(data), data);
+  assert.deepEqual(structuredClone(merged.txns), expected);
+  assert.equal(cleanCloudImports(merged), merged);
+  assert.equal(data.txns.length, 5);
+  const other = { txns: [{ ...first, id: "m", note: "other" }] };
+  assert.deepEqual(structuredClone(mergeCloudData(data, other).txns), expected);
+});
+
+// Imported transaction repairs preserve annotations and stay silent in realtime.
+test("import duplicates fill empty category and note locally and across devices", () => {
+  const load = sourceLoader();
+  const { dedupeImportedTxns } = load("src/lib/finance/dedupe.ts");
+  const { mergeCloudData } = load("src/lib/cloudMerge.ts");
+  const a = { id: "a", importKey: "fg:c:1", kind: "expense", amount: 3, date: "2026-11-01", category: "", note: " " };
+  const b = { ...a, id: "b", amount: 4, category: "Dining", note: "Coffee" };
+  const expected = [{ ...a, category: b.category, note: b.note }];
+  for (const [first, second] of [[a, b], [b, a]]) {
+    const rows = dedupeImportedTxns([first, second]);
+    assert.deepEqual(structuredClone(rows), expected);
+    assert.equal(dedupeImportedTxns(rows), rows);
+    const merged = mergeCloudData({ txns: [first] }, { txns: [second] });
+    assert.deepEqual(structuredClone(merged.txns), expected);
+    const third = { ...b, id: "z", note: "Other" };
+    assert.deepEqual(structuredClone(dedupeImportedTxns([third, first, second])), expected);
+  }
+});
+
+test("realtime import repair uploads silently but announces real changes", async (t) => {
+  const toasts = [];
+  const f = syncFixture({ family: false, toast: (message) => toasts.push(message) });
+  const txn = { id: "a", importKey: "fg:c:1" };
+  const data = { ...f.cloud.emptyCloudData(), txns: [txn] };
+  f.setRemote("user", remoteRow(data));
+  t.after(f.setup());
+  await f.run(0);
+  const duplicate = { ...data, txns: [txn, { ...txn, id: "z" }] };
+  f.emitRemote("user", remoteRow(duplicate, "2026-11-02T12:02:00Z"));
+  await f.run(2500);
+  assert.deepEqual(structuredClone(f.uploads[0].data.txns), [txn]);
+  assert.deepEqual(toasts, []);
+  f.emitRemote("user", remoteRow({ ...duplicate, tasks: [{ id: "new", title: "New" }] }, "2026-11-02T12:03:00Z"));
+  assert.deepEqual(toasts, ["Synced from another device"]);
+});
+
+// Push cron failure reporting on early exit
+test("push cron: logs prior user failures once when the ledger becomes unavailable", async () => {
+  const cron = pushCronFixture({ endpoints: ["first", "second"], claimError: { code: "offline" } });
+  cron.devices[0].user_id = "12345678-private";
+  cron.states.set(cron.devices[0].user_id, { tasks: [null] });
+
+  assert.deepEqual(await cron.run(), { status: 500, error: "push ledger unavailable", sent: 0, failed: 1 });
+  assert.deepEqual(cron.errors, [
+    ["[push] claim failed", "offline"],
+    ["[push] user processing failed", 1, "12345678"],
+  ]);
+});
+
+// M9 subscription pagination
+test("M9: the subscription mock excludes the cursor before applying the limit", () => {
+  const devices = ["a", "b", "c", "d"].map((endpoint) => ({ endpoint }));
+  assert.deepEqual(subscriptionPage(devices).gt("endpoint", "b").limit(1).data, [devices[2]]);
+});
+
+async function pendingLegacySync(t, owner = null) {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T10:00:00Z");
+  f.localStorage.setItem(f.cloud.SYNC_DIRTY_KEY, "1");
+  if (owner !== null) f.localStorage.setItem(f.cloud.SYNC_OWNER_KEY, owner);
+  f.useEmber.setState({ tasks: [{ id: "a", title: "Private A" }] });
+  f.setRemote("user", remoteRow({
+    ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }],
+  }, "2026-11-02T11:00:00Z"));
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.cloudSyncNow();
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), owner);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), "1");
+  assert.equal(f.localStorage.getItem(f.cloud.LAST_SYNC_KEY), "2026-11-02T10:00:00Z");
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: owner, accountId: "user",
+    hasCloudData: true, canMerge: owner === null,
+  });
+  return f;
+}
+
+test("pending legacy edits wait for explicit consent before merging with a newer cloud row", async (t) => {
+  const f = await pendingLegacySync(t);
+  await f.api.mergeLocalData();
+  await f.run(2500);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, null);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id).sort(), ["a", "b"]);
+  assert.equal(f.uploads.length, 1);
+  assert.equal(f.uploads[0].uid, "user");
+  assert.equal(f.uploads[0].previous, "2026-11-02T11:00:00Z");
+  assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.id).sort(), ["a", "b"]);
+});
+
+test("startFresh discards pending legacy edits without uploading them to the newer account", async (t) => {
+  const f = await pendingLegacySync(t);
+  await f.api.startFresh();
+  await f.run(2500);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "user");
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, null);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_DIRTY_KEY), null);
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["b"]);
+  assert.equal(f.uploads.length, 0);
+});
+
+test("mergeLocalData cannot merge pending edits belonging to a known different account", async (t) => {
+  const f = await pendingLegacySync(t, "other");
+  const question = f.api.useCloudStatus.getState().accountChoice;
+  await f.api.mergeLocalData();
+  await f.run(2500);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice, question);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "other");
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.equal(f.uploads.length, 0);
+});
+
+test("pending changes in an empty unowned store still require a choice and cannot merge into an empty account", async (t) => {
+  const f = syncFixture({ family: false });
+  f.localStorage.setItem(f.cloud.SYNC_DIRTY_KEY, "1");
+  t.after(f.setup());
+  await f.run(0);
+  await f.api.mergeLocalData();
+  await f.run(2500);
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: null, accountId: "user", hasCloudData: false, canMerge: false,
+  });
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), null);
+  assert.equal(f.uploads.length, 0);
+});
+
+test("explicit merge uses the pre-edit baseline even when the legacy stamp is newer", async (t) => {
+  const f = syncFixture({ family: false });
+  const deleted = { id: "deleted", title: "Deleted here" };
+  f.localStorage.setItem(f.cloud.LAST_SYNC_KEY, "2026-11-02T13:00:00Z");
+  f.useEmber.setState({ tasks: [deleted] });
+  f.setRemote("user", remoteRow({
+    ...f.cloud.emptyCloudData(), tasks: [deleted, { id: "remote", title: "Remote addition" }],
+  }));
+  t.after(f.setup());
+  f.useEmber.setState({ tasks: [] });
+  await f.run(0);
+  assert.equal(f.api.useCloudStatus.getState().accountChoice?.canMerge, true);
+  await f.api.mergeLocalData();
+  assert.equal(f.uploads.length, 1);
+  assert.deepEqual(Array.from(f.uploads[0].data.tasks, (task) => task.id), ["remote"]);
+});
+
+test("mergeLocalData rechecks the owner when its cloud pull finishes", async (t) => {
+  const f = await pendingLegacySync(t);
+  const { promise, resolve } = Promise.withResolvers();
+  f.setPull(() => promise);
+  const merging = f.api.mergeLocalData();
+  f.localStorage.setItem(f.cloud.SYNC_OWNER_KEY, "other");
+  resolve(remoteRow({ ...f.cloud.emptyCloudData(), tasks: [{ id: "b", title: "Private B" }] }));
+  await merging;
+  await f.run(2500);
+  assert.equal(f.uploads.length, 0);
+  assert.equal(f.localStorage.getItem(f.cloud.SYNC_OWNER_KEY), "other");
+  assert.deepEqual(Array.from(f.state.tasks, (task) => task.id), ["a"]);
+  assert.deepEqual({ ...f.api.useCloudStatus.getState().accountChoice }, {
+    kind: "foreign-local-data", previousAccountId: "other", accountId: "user", hasCloudData: true, canMerge: false,
+  });
+});
+
+// Task board: cards move by touch as well as by mouse.
+test("board drop targets: the carried card stays put over its own gap and lands between the others", () => {
+  const { cardBefore, nearestColumn, edgeStep, sameTarget } = sourceLoader()("src/components/tasks/boardDrop.ts");
+  const box = (top, height = 60, left = 0, width = 300) => ({ left, top, right: left + width, bottom: top + height });
+  const cards = [{ id: "a", box: box(100) }, { id: "b", box: box(168) }, { id: "c", box: box(236) }];
+  assert.equal(cardBefore(cards, 90, "x"), "a", "above every card: first place");
+  assert.equal(cardBefore(cards, 125, "x"), "a", "upper half of a card: in front of it");
+  assert.equal(cardBefore(cards, 140, "x"), "b", "lower half of a card: behind it");
+  assert.equal(cardBefore(cards, 164, "x"), "b", "the gap between two cards");
+  assert.equal(cardBefore(cards, 400, "x"), undefined, "below every card: the end");
+  // over the carried card itself it keeps its place instead of jumping to the end
+  for (const y of [170, 200, 225]) assert.equal(cardBefore(cards, y, "b"), "c");
+  assert.equal(cardBefore(cards, 300, "c"), undefined);
+
+  const row = ["backlog", "todo", "doing", "done"].map((id, i) => ({ id, box: box(80, 400, i * 318, 306) }));
+  assert.equal(nearestColumn(row, 400, 200).id, "todo", "inside a column");
+  assert.equal(nearestColumn(row, 309, 200).id, "backlog", "in the gap, nearer the left column");
+  assert.equal(nearestColumn(row, 316, 200).id, "todo", "in the gap, nearer the right column");
+  assert.equal(nearestColumn(row, 700, 900).id, "doing", "below the board: the column under the finger");
+  const grid = [
+    { id: "backlog", box: box(0, 200, 0, 300) }, { id: "todo", box: box(0, 200, 320, 300) },
+    { id: "doing", box: box(220, 200, 0, 300) }, { id: "done", box: box(220, 200, 320, 300) },
+  ];
+  assert.equal(nearestColumn(grid, 500, 300).id, "done", "two rows of columns on a tablet");
+  assert.equal(nearestColumn([], 0, 0), undefined);
+
+  assert.equal(edgeStep(0, 56), 0);
+  assert.equal(edgeStep(-5, 56), 0);
+  assert.ok(edgeStep(10, 56) < edgeStep(40, 56), "faster deeper in the zone");
+  assert.equal(edgeStep(56, 56, 14), 14);
+  assert.equal(edgeStep(500, 56, 14), 14, "never past the maximum");
+  assert.ok(sameTarget({ column: "todo", beforeId: "a" }, { column: "todo", beforeId: "a" }));
+  assert.ok(!sameTarget({ column: "todo" }, { column: "todo", beforeId: "a" }));
+  assert.ok(!sameTarget(null, { column: "todo" }));
+});
+
+test("the task board carries cards by touch, not by HTML drag and drop", () => {
+  const page = readFileSync(path.join(root, "src/app/tasks/page.tsx"), "utf8");
+  const hook = readFileSync(path.join(root, "src/components/tasks/useBoardDrag.ts"), "utf8");
+  // HTML drag and drop never worked by touch on iPhone; it must not come back
+  assert.doesNotMatch(page, /\bdraggable\b|onDragStart|onDragOver|dataTransfer/);
+  assert.match(page, /useBoardDrag\(scroller,/);
+  assert.match(page, /data-board-card=\{task\.id\}/);
+  assert.match(page, /data-board-col=\{col\.status\}/);
+  // a resting finger lifts the card: no text selection or callout on it
+  assert.match(page, /select-none[^"]*\[-webkit-touch-callout:none\]/);
+  // the click that ends a carry must not open the card
+  assert.match(page, /onClick=\{\(\) => !clickBlocked\(\) && onEdit\(task\)\}/);
+  // iOS only lets touchmove be cancelled when a non-passive listener already
+  // exists as the touch begins, so it is registered with the board, not later
+  const effect = hook.slice(hook.indexOf("root.addEventListener(\"touchstart\""));
+  assert.match(effect, /window\.addEventListener\("touchmove", onTouchMove, \{ passive: false \}\)/);
+  const onTouchStart = hook.slice(hook.indexOf("const onTouchStart"), hook.indexOf("const onTouchMove"));
+  assert.doesNotMatch(onTouchStart, /addEventListener/);
+  assert.match(hook, /if \(s\.active && e\.cancelable\) e\.preventDefault\(\);/);
 });

@@ -1,4 +1,4 @@
-import webpush from "web-push";
+import { setVapidDetails, sendNotification } from "web-push";
 
 /** Server-side Web Push. Keys live in env and never reach the browser. */
 
@@ -22,7 +22,7 @@ export function pushReady(): boolean {
 let configured = false;
 function configure() {
   if (configured) return;
-  webpush.setVapidDetails(
+  setVapidDetails(
     process.env.VAPID_SUBJECT || "mailto:noreply@ember.app",
     process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY!,
     process.env.VAPID_PRIVATE_KEY!,
@@ -61,7 +61,7 @@ export async function sendPush(
   }
 
   try {
-    await webpush.sendNotification(
+    await sendNotification(
       { endpoint: endpoint.href, keys: { p256dh: target.p256dh, auth: target.auth } },
       JSON.stringify(payload),
       { TTL: 3600, timeout: 10_000 },

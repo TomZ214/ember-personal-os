@@ -374,6 +374,15 @@ h1, h2, h3 {
   text-wrap: balance;
 }
 
+/* Task board: while a card is carried nothing gets selected, and the
+   cursor keeps holding it wherever it passes. */
+html.board-carrying,
+html.board-carrying * {
+  cursor: grabbing !important;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 /* ---- scrollbars ---- */
 * {
   scrollbar-width: thin;

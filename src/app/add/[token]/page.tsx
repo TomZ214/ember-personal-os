@@ -8,7 +8,7 @@ import { formatDistanceToNow, parseISO } from "date-fns";
 import { de } from "date-fns/locale";
 import { Check, CircleDashed, Flame, Loader2, Plus } from "lucide-react";
 import { listSharedTasks, supabase, type SharedTaskView } from "@/lib/cloud";
-import { defaultRule } from "@/lib/recurrence";
+import { defaultRule, repeatRuleComplete, sanitizeRepeatRule } from "@/lib/recurrence";
 import { PRIORITY_META, type Priority, type RepeatRule } from "@/lib/types";
 import { RepeatPicker } from "@/components/tasks/RepeatPicker";
 import { Button } from "@/components/ui/Button";
@@ -81,6 +81,12 @@ export default function QuickAddPage() {
   }, [token, loadSent]);
 
   const send = async () => {
+    // never drop a repeat silently: if the rule can't be stored, say so and keep the form
+    const rule = repeat.freq === "none" ? null : sanitizeRepeatRule(repeat);
+    if (repeat.freq !== "none" && !rule) {
+      setError("Diese Wiederholung kann nicht gespeichert werden. Bitte Intervall und Ende der Wiederholung prüfen.");
+      return;
+    }
     const sb = await supabase();
     if (!sb) {
       setError("Cloud-Sync ist auf diesem Server nicht eingerichtet.");
@@ -97,7 +103,7 @@ export default function QuickAddPage() {
       task_priority: priority,
       task_due: due || null,
       task_recurrence: "none",
-      task_repeat: repeat.freq === "none" ? null : repeat,
+      task_repeat: rule,
       task_time: due && time ? time : null, // a time only makes sense with a date
     });
     if (err) {
@@ -236,7 +242,7 @@ export default function QuickAddPage() {
             <Button
               variant="primary"
               onClick={send}
-              disabled={!title.trim() || phase === "sending"}
+              disabled={!title.trim() || !repeatRuleComplete(repeat) || phase === "sending"}
               className="w-full justify-center"
             >
               {phase === "sending" ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}

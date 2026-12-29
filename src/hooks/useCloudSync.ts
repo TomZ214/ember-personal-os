@@ -9,7 +9,8 @@ import {
   reconcileSharedTasks, supabase, SYNC_DIRTY_KEY, SYNC_OWNER_KEY, type CloudRow,
 } from "@/lib/cloud";
 import { useEmber, type CloudData } from "@/lib/store";
-import { mergeCloudData } from "@/lib/cloudMerge";
+import { sanitizeRepeatRule } from "@/lib/recurrence";
+import { cleanCloudImports, equal, mergeCloudData } from "@/lib/cloudMerge";
 import { subscribeToVaultWrites } from "@/lib/crypto";
 import { refreshPushSubscription } from "@/lib/push";
 import { toast } from "@/components/ui/toast";
@@ -38,6 +39,7 @@ interface CloudStatus {
     previousAccountId: string | null;
     accountId: string;
     hasCloudData: boolean;
+    canMerge: boolean;
   } | null;
 }
 
@@ -52,11 +54,13 @@ export const useCloudStatus = create<CloudStatus>(() => ({
   accountChoice: null,
 }));
 
+type AccountDecision = "keep" | "merge" | "fresh";
+
 const set = useCloudStatus.setState;
 let active: {
   uid: string;
   sync: () => Promise<void>;
-  choose: (keepLocal: boolean) => Promise<void>;
+  choose: (decision: AccountDecision) => Promise<void>;
 } | null = null;
 
 /* ---------------- actions ---------------- */
@@ -97,18 +101,24 @@ export async function cloudSyncNow(): Promise<void> {
 }
 
 export async function keepLocalData(): Promise<void> {
-  await active?.choose(true);
+  await active?.choose("keep");
+}
+
+export async function mergeLocalData(): Promise<void> {
+  await active?.choose("merge");
 }
 
 export async function startFresh(): Promise<void> {
-  await active?.choose(false);
+  await active?.choose("fresh");
 }
 
 const INBOX_PRIORITIES = ["low", "medium", "high", "urgent"] as const;
 const INBOX_RECURRENCES = ["none", "daily", "weekly", "monthly"] as const;
+const INBOX_BATCH_SIZE = 200; // Stay below the store's receipt limit.
 
 /** Persist the import and its receipt before acknowledging the inbox rows. */
 async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> {
+  let added = 0;
   try {
     const pending = await readInboxTasks(uid);
     if (!isCurrent()) return;
@@ -118,42 +128,49 @@ async function drainInbox(uid: string, isCurrent: () => boolean): Promise<void> 
     if (stillOffered.length !== receipts.length) {
       useEmber.setState({ importedInboxIds: Object.fromEntries(stillOffered) });
     }
-    if (pending.length === 0) return;
-    const { addTask, tasks, importedInboxIds } = useEmber.getState();
-    const imported = new Set([...Object.keys(importedInboxIds), ...tasks.map((t) => t.sharedId)]);
-    let added = 0;
-    for (const t of pending) {
-      const priority = INBOX_PRIORITIES.find((p) => p === t.priority) ?? "medium";
-      const recurrence = INBOX_RECURRENCES.find((r) => r === t.recurrence) ?? "none";
-      addTask({
-        title: t.title,
-        notes: [t.notes, t.sender ? `Von ${t.sender}` : null].filter(Boolean).join("\n") || undefined,
-        tags: ["family"],
-        priority,
-        due: t.due ?? undefined,
-        time: t.time ?? undefined,
-        repeat: t.repeat ?? undefined,
-        recurrence: t.repeat ? "none" : recurrence,
-        sharedId: t.id,
-      });
-      if (!imported.has(t.id)) added++;
-    }
-
     const { storage, name } = useEmber.persist.getOptions();
     if (!storage || !name) return;
-    const stored = await storage.getItem(name);
-    const ids = pending.map((t) => t.id);
-    if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) return;
-    await acknowledgeInboxTasks(uid, ids, isCurrent);
-    if (!isCurrent()) return;
-    useEmber.setState((s) => ({
-      importedInboxIds: Object.fromEntries(Object.entries(s.importedInboxIds).filter(([id]) => !offered.has(id))),
-    }));
-    if (added) {
-      toast(added === 1 ? "1 neue Aufgabe von der Familie" : `${added} neue Aufgaben von der Familie`);
+    // Clear existing receipts first so imports cannot evict receipts for later batches.
+    const { addTask, tasks, importedInboxIds } = useEmber.getState();
+    const ordered = [
+      ...pending.filter((t) => importedInboxIds[t.id]),
+      ...pending.filter((t) => !importedInboxIds[t.id]),
+    ];
+    const imported = new Set([...Object.keys(importedInboxIds), ...tasks.map((t) => t.sharedId)]);
+    for (let offset = 0; offset < ordered.length; offset += INBOX_BATCH_SIZE) {
+      const batch = ordered.slice(offset, offset + INBOX_BATCH_SIZE);
+      for (const t of batch) {
+        const priority = INBOX_PRIORITIES.find((p) => p === t.priority) ?? "medium";
+        const recurrence = INBOX_RECURRENCES.find((r) => r === t.recurrence) ?? "none";
+        addTask({
+          title: t.title,
+          notes: [t.notes, t.sender ? `Von ${t.sender}` : null].filter(Boolean).join("\n") || undefined,
+          tags: ["family"],
+          priority,
+          due: t.due ?? undefined,
+          time: t.time ?? undefined,
+          repeat: sanitizeRepeatRule(t.repeat),
+          recurrence: t.repeat != null ? "none" : recurrence,
+          sharedId: t.id,
+        });
+      }
+
+      const stored = await storage.getItem(name);
+      const ids = batch.map((t) => t.id);
+      if (!ids.every((id) => stored?.state.importedInboxIds?.[id]) || !isCurrent()) break;
+      await acknowledgeInboxTasks(uid, ids, isCurrent);
+      if (!isCurrent()) return;
+      const confirmed = new Set(ids);
+      useEmber.setState((s) => ({
+        importedInboxIds: Object.fromEntries(Object.entries(s.importedInboxIds).filter(([id]) => !confirmed.has(id))),
+      }));
+      added += batch.filter((t) => !imported.has(t.id)).length;
     }
   } catch {
     // Leave rows available for retry if the inbox or local storage failed.
+  }
+  if (added && isCurrent()) {
+    toast(added === 1 ? "1 neue Aufgabe von der Familie" : `${added} neue Aufgaben von der Familie`);
   }
 }
 
@@ -174,23 +191,10 @@ export function CloudSyncEngine() {
     }, 0);
     if (!configured) return () => clearTimeout(boot);
 
-    // the client library is loaded on demand (see supabase()); if this effect
-    // is torn down before it arrives — Strict Mode does exactly that — the
-    // engine never starts
-    let cancelled = false;
-    let teardown: (() => void) | null = null;
-    void supabase()
-      .then((sb) => {
-        if (sb && !cancelled) teardown = startEngine(sb);
-      })
-      .catch((e) => {
-        if (!cancelled) set({ authLoading: false, error: e instanceof Error ? e.message : String(e) });
-      });
-
+    const teardown = startEngine();
     return () => {
-      cancelled = true;
       clearTimeout(boot);
-      teardown?.();
+      teardown();
     };
   }, []);
 
@@ -198,7 +202,7 @@ export function CloudSyncEngine() {
 }
 
 /** Subscribe to auth, realtime and local changes. */
-function startEngine(sb: SupabaseClient): () => void {
+function startEngine(): () => void {
   let stopSession: (() => void) | undefined;
   let scheduleUpload: (() => void) | undefined;
   let disposed = false;
@@ -208,14 +212,17 @@ function startEngine(sb: SupabaseClient): () => void {
   let baseline = localStorage.getItem(SYNC_DIRTY_KEY) ? undefined : observed;
 
   const dirty = () => revision !== 0 || !!localStorage.getItem(SYNC_DIRTY_KEY);
+  const markDirty = () => {
+    revision++;
+    // Keep the in-memory dirty revision if storage is full.
+    try { localStorage.setItem(SYNC_DIRTY_KEY, "1"); } catch { /* local storage unavailable */ }
+  };
   const localChange = () => {
     if (applyingRemote) return;
     const next = collectCloudData();
     if (!Object.keys(next).some((key) => next[key as keyof CloudData] !== observed[key as keyof CloudData])) return;
     observed = next;
-    revision++;
-    // Keep the in-memory dirty revision if storage is full.
-    try { localStorage.setItem(SYNC_DIRTY_KEY, "1"); } catch { /* local storage unavailable */ }
+    markDirty();
     scheduleUpload?.();
   };
   const unsubStore = useEmber.subscribe(localChange);
@@ -231,7 +238,7 @@ function startEngine(sb: SupabaseClient): () => void {
     }
   }
 
-  function startSync(uid: string) {
+  function startSync(sb: SupabaseClient, uid: string) {
     if (disposed || active?.uid === uid) return;
     stopSession?.();
     set({ accountChoice: null, lastSync: null, syncing: false, error: null });
@@ -259,16 +266,34 @@ function startEngine(sb: SupabaseClient): () => void {
       localStorage.setItem(LAST_SYNC_KEY, at);
       set({ lastSync: at });
     };
+    const replaceSnapshot = (incoming: CloudData) => {
+      const data = cleanCloudImports(incoming);
+      apply(data);
+      baseline = observed;
+      revision = 0;
+      if (data !== incoming) markDirty();
+      else if (localStorage.getItem(SYNC_DIRTY_KEY)) localStorage.removeItem(SYNC_DIRTY_KEY);
+    };
     const receive = (row: CloudRow) => {
-      if (lastSync && Date.parse(row.updated_at) <= Date.parse(lastSync)) return false;
+      const incomingTime = Date.parse(row.updated_at);
+      const lastTime = lastSync ? Date.parse(lastSync) : -Infinity;
+      if (incomingTime < lastTime) return false;
+      if (incomingTime === lastTime) {
+        // Hydration can repair an already synced snapshot. Upload that repair
+        // without reapplying an old snapshot over unrelated local changes.
+        if (dirty() || cleanCloudImports(row.data) === row.data) return false;
+        const local = cleanCloudImports(observed);
+        if (local !== observed) apply(local);
+        markDirty();
+        return true;
+      }
       if (dirty()) {
         apply(mergeCloudData(collectCloudData(), row.data, baseline));
         // An in-flight upload only covers the snapshot it captured.
         revision++;
         baseline = { ...baseline, ...row.data };
       } else {
-        apply(row.data);
-        baseline = observed;
+        replaceSnapshot(row.data);
       }
       setLastSync(row.updated_at);
       return true;
@@ -329,7 +354,14 @@ function startEngine(sb: SupabaseClient): () => void {
       return running;
     }
 
-    async function initialize(choice?: boolean) {
+    function askAccount(previousAccountId: string | null, hasCloudData: boolean) {
+      set({ accountChoice: {
+        kind: "foreign-local-data", previousAccountId, accountId: uid, hasCloudData,
+        canMerge: previousAccountId === null && hasCloudData,
+      } });
+    }
+
+    async function initialize(choice?: AccountDecision) {
       if (choosing || !isCurrent()) return;
       choosing = true;
       try {
@@ -337,26 +369,32 @@ function startEngine(sb: SupabaseClient): () => void {
         if (!isCurrent()) return;
         const remote = newest && (!pulled || Date.parse(newest.updated_at) > Date.parse(pulled.updated_at))
           ? newest : pulled;
-        // Devices synced before the account marker existed: a last-sync stamp
-        // means this device synced with an account that is signed in now
-        // (sign-out used to clear it). It counts as this account's data only
-        // when this account has a cloud row to have synced with; an expired
-        // session followed by a different, empty account goes through the
-        // account question instead.
-        if (localStorage.getItem(SYNC_OWNER_KEY) === null && localStorage.getItem(LAST_SYNC_KEY) !== null && remote) {
+        // Silently retain legacy data only with no pending edits and a cloud
+        // row at least as recent as the last sync. Otherwise ask before using
+        // local data. A clean snapshot can still be replaced by the cloud.
+        const legacySync = localStorage.getItem(LAST_SYNC_KEY);
+        let owner = localStorage.getItem(SYNC_OWNER_KEY);
+        if (choice === undefined && owner === null && !dirty() && legacySync !== null && remote &&
+          Date.parse(remote.updated_at) >= Date.parse(legacySync)) {
           localStorage.setItem(SYNC_OWNER_KEY, uid);
+          owner = uid;
         }
-        const owner = localStorage.getItem(SYNC_OWNER_KEY);
         const different = owner !== uid;
-        const foreignData = owner !== null || hasLocalCloudData();
-        if (different && foreignData &&
-          ((choice === undefined && (!remote || dirty())) || (remote && choice === true))) {
-          set({ accountChoice: { kind: "foreign-local-data", previousAccountId: owner, accountId: uid, hasCloudData: !!remote } });
+        // Recheck ownership and the cloud row after the asynchronous pull.
+        if (choice === "merge" && (owner !== null || !remote)) {
+          askAccount(owner, !!remote);
+          return;
+        }
+        if (different && (
+          (choice === undefined && (dirty() || (!remote && (owner !== null || hasLocalCloudData())))) ||
+          (choice === "keep" && remote)
+        )) {
+          askAccount(owner, !!remote);
           return;
         }
         let adoptedAt: string | null = null;
         if (different) {
-          if (choice === true && !remote) {
+          if (choice === "keep" && !remote) {
             // Claim the empty cloud row before relabeling local data. If another
             // device filled it first, the foreign snapshot must stay separate.
             const version = revision;
@@ -364,7 +402,7 @@ function startEngine(sb: SupabaseClient): () => void {
             adoptedAt = await pushCloud(uid, snapshot, null, isCurrent, owner);
             if (!isCurrent() || localStorage.getItem(SYNC_OWNER_KEY) !== owner) return;
             if (!adoptedAt) {
-              set({ accountChoice: { kind: "foreign-local-data", previousAccountId: owner, accountId: uid, hasCloudData: true } });
+              askAccount(owner, true);
               return;
             }
             baseline = snapshot;
@@ -372,16 +410,13 @@ function startEngine(sb: SupabaseClient): () => void {
               revision = 0;
               localStorage.removeItem(SYNC_DIRTY_KEY);
             }
-          } else if (remote || choice === false) {
+          } else if (choice !== "merge" && (remote || choice === "fresh")) {
             // An interrupted replacement must not leave the new data labeled as the old account.
             localStorage.removeItem(SYNC_OWNER_KEY);
-            apply({ ...emptyCloudData(), ...remote?.data });
-            baseline = observed;
-            revision = 0;
-            localStorage.removeItem(SYNC_DIRTY_KEY);
+            replaceSnapshot({ ...emptyCloudData(), ...remote?.data });
           }
           // Inbox rows belong to their recipient. Retained tasks still deduplicate by sharedId.
-          if (owner !== null || remote || choice === false) {
+          if (owner !== null || remote || choice === "fresh") {
             useEmber.setState({ importedInboxIds: {} });
           }
           localStorage.removeItem(LAST_SYNC_KEY);
@@ -389,6 +424,11 @@ function startEngine(sb: SupabaseClient): () => void {
           if (adoptedAt) {
             setLastSync(adoptedAt);
             if (newest) receive(newest);
+          } else if (choice === "merge" && remote) {
+            // The legacy timestamp belongs to an unknown account. Always
+            // reconcile against this row, using the existing local baseline.
+            revision++;
+            receive(remote);
           } else if (remote) {
             setLastSync(remote.updated_at);
           }
@@ -400,10 +440,10 @@ function startEngine(sb: SupabaseClient): () => void {
 
         ready = true;
         set({ accountChoice: null, error: null });
-        if (!remote && !adoptedAt) {
+        if (choice === "merge" || (!remote && !adoptedAt)) {
           // Even an empty account must retry its first upload after a conflict.
-          revision++;
-          running = upload(null);
+          if (!remote) revision++;
+          running = upload(remote);
           try { await running; } finally { running = null; }
         }
         if (canSync()) {
@@ -421,9 +461,12 @@ function startEngine(sb: SupabaseClient): () => void {
     const session = {
       uid,
       sync: () => sync(true),
-      choose: async (keepLocal: boolean) => {
+      choose: async (decision: AccountDecision) => {
         const choice = useCloudStatus.getState().accountChoice;
-        if (choice?.accountId === uid && !(keepLocal && choice.hasCloudData)) await initialize(keepLocal);
+        if (choice?.accountId !== uid) return;
+        if (decision === "keep" && choice.hasCloudData) return;
+        if (decision === "merge" && !choice.canMerge) return;
+        await initialize(decision);
       },
     };
     active = session;
@@ -444,9 +487,10 @@ function startEngine(sb: SupabaseClient): () => void {
             return;
           }
           try {
+            const previous = observed;
             if (receive(row)) {
               if (dirty()) schedule();
-              toast("Synced from another device", "info");
+              if (!equal(cleanCloudImports(previous), observed)) toast("Synced from another device", "info");
             }
           } catch (error) {
             setError(error);
@@ -465,30 +509,46 @@ function startEngine(sb: SupabaseClient): () => void {
     void initialize();
   }
 
-  const updateSession = (s: Awaited<ReturnType<typeof sb.auth.getSession>>["data"]["session"]) => {
-    if (disposed) return;
-    set({ authLoading: false, signedIn: !!s, email: s?.user.email ?? null });
-    if (s) startSync(s.user.id);
-    else {
-      stopSession?.();
-      set({ accountChoice: null, lastSync: null, syncing: false });
-    }
-  };
+  function connect(sb: SupabaseClient) {
+    const updateSession = (s: Awaited<ReturnType<typeof sb.auth.getSession>>["data"]["session"]) => {
+      if (disposed) return;
+      set({ authLoading: false, signedIn: !!s, email: s?.user.email ?? null });
+      if (s) startSync(sb, s.user.id);
+      else {
+        stopSession?.();
+        set({ accountChoice: null, lastSync: null, syncing: false });
+      }
+    };
 
-  let authChanged = false;
-  const init = setTimeout(async () => {
-    const { data } = await sb.auth.getSession();
-    if (!authChanged) updateSession(data.session);
-  }, 0);
-  const { data: authSub } = sb.auth.onAuthStateChange((_evt, s) => {
-    authChanged = true;
-    updateSession(s);
-  });
+    let authChanged = false;
+    const init = setTimeout(async () => {
+      const { data } = await sb.auth.getSession();
+      if (!authChanged) updateSession(data.session);
+    }, 0);
+    const { data: authSub } = sb.auth.onAuthStateChange((_evt, s) => {
+      authChanged = true;
+      updateSession(s);
+    });
+
+    return () => {
+      clearTimeout(init);
+      authSub.subscription.unsubscribe();
+    };
+  }
+
+  // Observe edits throughout the import, even before auth can start.
+  let disconnect: (() => void) | undefined;
+  void supabase()
+    .then((sb) => {
+      if (sb && !disposed) disconnect = connect(sb);
+    })
+    .catch((e) => {
+      if (!disposed) set({ authLoading: false, error: e instanceof Error ? e.message : String(e) });
+    });
 
   return () => {
     disposed = true;
-    clearTimeout(init);
-    authSub.subscription.unsubscribe();
+    disconnect?.();
     stopSession?.();
     unsubStore();
     unsubVault();

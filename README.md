@@ -24,7 +24,7 @@ device.
 
 ## Checks
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and every push to `main` (Ubuntu, Node 20): `npm ci`, `npm test`, `npx tsc --noEmit`, `npx eslint .`, and `npx next build`. No secrets.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and every push to `main` (Ubuntu, Node 22, same as Netlify): `npm ci`, `npm test`, `npx tsc --noEmit`, `npx eslint .`, and `npx next build`. No secrets.
 
 ## The idea
 

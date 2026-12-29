@@ -1,4 +1,4 @@
-import { checkAiAccess } from "@/lib/server/ai-access";
+import { aiAccessConfigured, checkAiAccess } from "@/lib/server/ai-access";
 import { NextResponse, type NextRequest } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 
@@ -49,7 +49,7 @@ const SCHEMA = {
 };
 
 export async function GET() {
-  return NextResponse.json({ configured: !!process.env.ANTHROPIC_API_KEY });
+  return NextResponse.json({ configured: !!process.env.ANTHROPIC_API_KEY && aiAccessConfigured() });
 }
 
 interface Body {
