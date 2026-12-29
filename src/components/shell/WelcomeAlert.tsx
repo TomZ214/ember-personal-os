@@ -119,6 +119,8 @@ export function WelcomeAlert() {
     const t = setTimeout(() => {
       if (decided.current) return;
       decided.current = true;
+      // The user may already be editing by the time the boot animation ends.
+      if (document.querySelector('[aria-modal="true"]')) return;
       const snap = build();
       if (snap.items.length > 0) {
         setSnapshot(snap);
@@ -364,7 +366,7 @@ function AllClearPill() {
   return (
     <motion.div
       {...PILL}
-      className="glass glass-edge pointer-events-none fixed right-4 top-[calc(env(safe-area-inset-top)+4.25rem)] z-(--z-toast) flex items-center gap-2.5 rounded-full py-2.5 pl-3 pr-4 shadow-[0_16px_40px_-12px_rgba(0,0,0,0.6)] sm:right-6"
+      className="glass glass-edge pointer-events-none fixed right-4 top-[calc(env(safe-area-inset-top)+4.25rem)] z-(--z-backdrop) flex items-center gap-2.5 rounded-full py-2.5 pl-3 pr-4 shadow-[0_16px_40px_-12px_rgba(0,0,0,0.6)] sm:right-6"
     >
       <span className="flex h-6 w-6 items-center justify-center rounded-full bg-success/15 text-success">
         <Check size={13} strokeWidth={3} />

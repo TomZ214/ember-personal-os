@@ -72,6 +72,8 @@ export interface Task {
   recurrence?: TaskRecurrence;
   /** the advanced rule; completing the task schedules the next occurrence */
   repeat?: RepeatRule;
+  /** This occurrence already created its successor, even if reopened later. */
+  successorCreated?: boolean;
   /** minutes before the due time to send a reminder push */
   reminder?: number | null;
   /** links a family-submitted task to its shared_tasks row, so the sender can

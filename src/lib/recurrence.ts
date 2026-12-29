@@ -1,5 +1,5 @@
 import {
-  addDays, addHours, addMonths, addYears, format, getDaysInMonth, isValid, parse,
+  addDays, addMonths, addYears, format, getDaysInMonth, isValid, parse,
 } from "date-fns";
 import type { RepeatFreq, RepeatRule, Task, TaskRecurrence } from "./types";
 
@@ -101,7 +101,7 @@ export function ruleForTask(task: Pick<Task, "repeat" | "recurrence" | "due">): 
   if (task.repeat != null) {
     const rule = sanitizeRepeatRule(task.repeat);
     if (!rule) return defaultRule();
-    if (rule.freq !== "none") return withDefaults(rule);
+    return withDefaults(rule);
   }
   const legacy = task.recurrence;
   if (legacy && legacy !== "none") return { freq: legacy, interval: 1, end: { kind: "forever" } };
@@ -141,14 +141,17 @@ function nthWeekdayOfMonth(ref: Date, nth: number, weekday: number): Date {
  */
 export function nextOccurrence(rule: RepeatRule, fromDate: string, fromTime?: string): { date: string; time?: string } | null {
   const r = sanitizeRepeatRule(rule);
-  if (!r || r.freq === "none") return null;
+  if (!r || r.freq === "none" || ruleExhausted(r)) return null;
 
   const from = parseDate(fromDate, fromTime);
   let next: Date;
 
   switch (r.freq) {
     case "hourly":
-      next = addHours(from, r.interval);
+      // Use local clock hours. An elapsed hour during the autumn clock
+      // change could otherwise produce the same HH:mm indefinitely.
+      next = new Date(from);
+      next.setHours(from.getHours() + r.interval);
       break;
 
     case "daily":
@@ -166,18 +169,11 @@ export function nextOccurrence(rule: RepeatRule, fromDate: string, fromTime?: st
       break;
 
     case "weekly": {
-      const days = (r.weekdays && r.weekdays.length ? r.weekdays : [from.getDay()]).slice().sort((a, b) => a - b);
-      // try later this week first
-      let cursor = addDays(from, 1);
-      const startWeekday = from.getDay();
-      const laterThisWeek = days.find((d) => d > startWeekday);
-      if (laterThisWeek !== undefined) {
-        next = addDays(from, laterThisWeek - startWeekday);
-      } else {
-        // jump interval weeks ahead, then to the first selected weekday
-        cursor = addDays(from, 7 * r.interval - startWeekday); // start of that week (Sunday)
-        next = addDays(cursor, days[0]);
-      }
+      // Stored weekdays use JS numbering, but the picker starts on Monday.
+      const start = from.getDay() || 7;
+      const days = r.weekdays?.length ? r.weekdays.map((day) => day || 7) : [start];
+      const offsets = days.map((day) => day - start + (day > start ? 0 : 7 * r.interval));
+      next = addDays(from, Math.min(...offsets));
       break;
     }
 
@@ -275,7 +271,7 @@ export function describeRepeat(rule: RepeatRule, lang: Lang = "en"): string {
     case "weekends": base = de ? "Jedes Wochenende (Sa & So)" : "Every weekend (Sat & Sun)"; break;
     case "weekly": {
       const days = r.weekdays && r.weekdays.length
-        ? r.weekdays.slice().sort((a, b) => a - b).map((d) => wl[d]).join(", ")
+        ? r.weekdays.slice().sort((a, b) => (a || 7) - (b || 7)).map((d) => wl[d]).join(", ")
         : "";
       const every = de ? (n === 1 ? "Jede Woche" : `Alle ${n} Wochen`) : (n === 1 ? "Every week" : `Every ${n} weeks`);
       base = every + (days ? (de ? ` am ${days}` : ` on ${days}`) : "");
