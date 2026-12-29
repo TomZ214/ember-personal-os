@@ -3,7 +3,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { completionDayKey, dayKey, todayKey } from "./dates";
-import { advanceEnd, nextOccurrence as ruleNext, ruleExhausted, ruleForTask } from "./recurrence";
+import { advanceEnd, nextOccurrence as ruleNext, ruleForTask } from "./recurrence";
 import { dedupeImportedTxns } from "./finance/dedupe";
 import { purgeSeedData } from "./migrations";
 import { cleanProfile, emptyNutrition, type FoodEntry, type Food, type Meal, type NutritionProfile, type NutritionState } from "./nutrition";
@@ -31,7 +31,7 @@ export const COMPLETED_TASK_TTL_HOURS = 36;
  */
 function nextTaskOccurrence(task: Task, order: number): Task | null {
   let rule = ruleForTask(task);
-  if (rule.freq === "none" || ruleExhausted(rule)) return null;
+  if (rule.freq === "none") return null;
   const from = task.due ?? todayKey();
   if (rule.freq === "monthly" && rule.monthly?.mode !== "weekday" && rule.monthly?.day === undefined) {
     const day = Number(from.slice(8, 10));
@@ -56,6 +56,15 @@ function nextTaskOccurrence(task: Task, order: number): Task | null {
     subtasks: task.subtasks.map((s) => ({ ...s, done: false })),
     order,
   };
+}
+
+/** Only called on a fresh task object, never mutate an existing store record. */
+function finishTask(task: Task, order: number): Task | null {
+  task.completedAt = new Date().toISOString();
+  if (task.successorCreated) return null;
+  const successor = nextTaskOccurrence(task, order);
+  if (successor) task.successorCreated = true;
+  return successor;
 }
 
 /** the slices that sync to the cloud (and nothing else — no tokens, no UI state) */
@@ -283,20 +292,21 @@ export const useEmber = create<EmberState>()(
           if (t.sharedId && (s.importedInboxIds[t.sharedId] === true || s.tasks.some((task) => task.sharedId === t.sharedId))) {
             return { importedInboxIds };
           }
+          const now = new Date().toISOString();
+          const task: Task = {
+            id: t.sharedId ?? uid(), title: t.title, notes: t.notes, status: t.status ?? "todo",
+            priority: t.priority ?? "medium", due: t.due, time: t.time, tags: t.tags ?? [],
+            subtasks: t.subtasks ?? [], createdAt: now, updatedAt: now,
+            recurrence: t.recurrence ?? "none", repeat: t.repeat, reminder: t.reminder ?? null,
+            sharedId: t.sharedId,
+            order: Math.min(0, ...s.tasks.map((x) => x.order)) - 1,
+          };
+          const finished = task.status === "done";
+          const successor = finished ? finishTask(task, task.order - 1) : null;
           return {
             importedInboxIds,
-            tasks: [
-              {
-                id: t.sharedId ?? uid(), title: t.title, notes: t.notes, status: t.status ?? "todo",
-                priority: t.priority ?? "medium", due: t.due, time: t.time, tags: t.tags ?? [],
-                subtasks: t.subtasks ?? [], createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-                recurrence: t.recurrence ?? "none", repeat: t.repeat, reminder: t.reminder ?? null,
-                sharedId: t.sharedId,
-                order: Math.min(0, ...s.tasks.map((x) => x.order)) - 1,
-              },
-              ...s.tasks,
-            ],
+            tasks: [...(successor ? [successor] : []), task, ...s.tasks],
+            ...(finished ? { pet: rewardPet(s.pet, taskRewardKey(task.id)) } : {}),
           };
         }),
       updateTask: (id, patch) =>
@@ -307,8 +317,7 @@ export const useEmber = create<EmberState>()(
             if (t.id !== id) return t;
             const next = { ...t, ...patch, updatedAt: new Date().toISOString() };
             if (patch.status === "done" && t.status !== "done") {
-              next.completedAt = new Date().toISOString();
-              const repeat = nextTaskOccurrence(next, Math.min(0, ...s.tasks.map((x) => x.order)) - 1);
+              const repeat = finishTask(next, Math.min(0, ...s.tasks.map((x) => x.order)) - 1);
               if (repeat) spawned.push(repeat);
               // something done: the cat gets a treat (once per task, ever)
               pet = rewardPet(pet, taskRewardKey(t.id));
@@ -360,17 +369,15 @@ export const useEmber = create<EmberState>()(
           const col = rest.filter((t) => t.status === status).sort((a, b) => a.order - b.order);
           const idx = beforeId ? col.findIndex((t) => t.id === beforeId) : col.length;
           const dropped: Task = {
-            ...moving, status,
-            completedAt: status === "done" ? moving.completedAt ?? new Date().toISOString() : undefined,
+            ...moving, status, updatedAt: new Date().toISOString(),
+            completedAt: status === "done" ? moving.completedAt : undefined,
           };
+          const finished = status === "done" && moving.status !== "done";
+          const repeat = finished
+            ? finishTask(dropped, Math.min(0, ...s.tasks.map((x) => x.order)) - 1)
+            : null;
           col.splice(idx === -1 ? col.length : idx, 0, dropped);
           const reordered = col.map((t, i) => ({ ...t, order: i }));
-          // dragging a recurring task into Done schedules the next one too
-          const repeat =
-            status === "done" && moving.status !== "done"
-              ? nextTaskOccurrence(dropped, Math.min(0, ...s.tasks.map((x) => x.order)) - 1)
-              : null;
-          const finished = status === "done" && moving.status !== "done";
           return {
             tasks: [
               ...(repeat ? [repeat] : []),

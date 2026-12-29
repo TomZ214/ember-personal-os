@@ -66,7 +66,7 @@ export function RepeatPicker({
     <div className="flex flex-col gap-3">
       {/* only split into two columns when the interval field is actually shown,
           otherwise the frequency dropdown renders half-width with dead space */}
-      <div className={showInterval ? "grid grid-cols-2 gap-3" : ""}>
+      <div className={showInterval ? "grid gap-3 sm:grid-cols-2" : ""}>
         <label className="block">
           <Label>{t.repeats}</Label>
           <Select
@@ -97,7 +97,7 @@ export function RepeatPicker({
                 value={value.interval}
                 onChange={(e) => set({ interval: clampRepeatNumber(e.target.value) })}
                 className="w-20 text-center"
-                aria-label="Interval"
+                aria-label={lang === "de" ? "Intervall" : "Interval"}
               />
               <span className="text-sm text-muted">{UNIT[lang][value.freq]}</span>
             </div>
@@ -109,20 +109,23 @@ export function RepeatPicker({
         {value.freq === "weekly" && (
           <Reveal key="wk">
             <Label>{t.onDays}</Label>
-            <div className="flex gap-1.5">
+            <div className="grid grid-cols-7 gap-1">
               {WD[lang].map(({ d, l }) => {
-                const on = (value.weekdays ?? []).includes(d);
+                const selected = value.weekdays?.length ? value.weekdays : [dueWeekday ?? 1];
+                const on = selected.includes(d);
                 return (
                   <button
                     key={d}
                     type="button"
+                    aria-label={WEEKDAY_NAMES[lang][d]}
                     aria-pressed={on}
                     onClick={() => {
-                      const cur = new Set(value.weekdays ?? []);
+                      const cur = new Set(selected);
+                      if (on && cur.size === 1) return;
                       if (on) cur.delete(d); else cur.add(d);
                       set({ weekdays: [...cur].sort((a, b) => a - b) });
                     }}
-                    className={`flex h-9 min-w-9 items-center justify-center rounded-full px-2 text-[13px] font-medium transition-colors ${
+                    className={`flex h-9 min-w-0 items-center justify-center rounded-full text-[13px] font-medium transition-colors ${
                       on ? "bg-accent/20 text-accent" : "bg-white/[0.05] text-muted hover:bg-white/[0.09]"
                     }`}
                   >
@@ -187,6 +190,7 @@ export function RepeatPicker({
             <Label>{t.ends}</Label>
             <div className="flex flex-wrap items-center gap-2">
               <Select
+                aria-label={t.ends}
                 value={end.kind}
                 onChange={(e) => {
                   const kind = e.target.value as RepeatEnd["kind"];
@@ -209,7 +213,7 @@ export function RepeatPicker({
                   value={end.date}
                   onChange={(e) => set({ end: { kind: "until", date: e.target.value } })}
                   className="h-9 w-40"
-                  aria-label="Repeat until"
+                  aria-label={lang === "de" ? "Wiederholen bis" : "Repeat until"}
                 />
               )}
               {end.kind === "count" && (
@@ -223,7 +227,7 @@ export function RepeatPicker({
                     value={end.count}
                     onChange={(e) => set({ end: { kind: "count", count: clampRepeatNumber(e.target.value) } })}
                     className="h-9 w-20 text-center"
-                    aria-label="Number of times"
+                    aria-label={lang === "de" ? "Anzahl der Termine" : "Number of times"}
                   />
                   {t.times}
                 </span>

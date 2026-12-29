@@ -15,7 +15,7 @@ import { cloudSyncNow, useCloudStatus } from "@/hooks/useCloudSync";
 import { useEmber, useHydrated } from "@/lib/store";
 import { friendlyDay, todayKey } from "@/lib/dates";
 import { reminderKey, useLang, useT } from "@/lib/i18n";
-import { defaultRule, repeatRuleComplete, repeats, repeatShort, ruleForTask, sanitizeRepeatRule } from "@/lib/recurrence";
+import { defaultRule, nextOccurrence, repeatRuleComplete, repeats, repeatShort, ruleExhausted, ruleForTask, sanitizeRepeatRule } from "@/lib/recurrence";
 import {
   PRIORITY_META, REMINDER_OPTIONS, type Priority, type RepeatRule, type Task, type TaskRecurrence,
   type TaskStatus,
@@ -441,6 +441,9 @@ function TaskEditor({ open, task, onClose }: { open: boolean; task?: Task; onClo
   const dueWeekday = due ? parseISO(due).getDay() : undefined;
 
   const repeatReady = repeatRuleComplete(repeat);
+  const preview = !task?.successorCreated && due && repeats(repeat) && repeatReady
+    ? nextOccurrence(repeat, due, time || undefined)
+    : null;
 
   const save = () => {
     if (!title.trim() || !repeatReady) return;
@@ -538,19 +541,35 @@ function TaskEditor({ open, task, onClose }: { open: boolean; task?: Task; onClo
         </label>
 
         <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
-          <RepeatPicker value={repeat} onChange={setRepeat} dueWeekday={dueWeekday} lang={lang} />
+          {task?.successorCreated ? (
+            <p className="text-sm text-muted">{t("tasks.repeatCreated")}</p>
+          ) : (
+            <>
+              <RepeatPicker value={repeat} onChange={setRepeat} dueWeekday={dueWeekday} lang={lang} />
+              {repeats(repeat) && repeatReady && (
+                <p role="status" className="mt-2 flex items-center gap-1.5 text-xs text-muted">
+                  <Repeat size={12} className="shrink-0 text-accent" />
+                  {preview ? (
+                    <span>
+                      {t("tasks.repeatNext")}{" "}
+                      <time className="inline-block font-medium text-ink" dateTime={preview.date + (preview.time ? "T" + preview.time : "")}>
+                        {parseISO(preview.date).toLocaleDateString(lang, {
+                          weekday: "short", day: "numeric", month: "short", year: "numeric",
+                        })}
+                        {preview.time && " · " + preview.time}
+                      </time>
+                    </span>
+                  ) : t(due || ruleExhausted(repeat) ? "tasks.repeatLast" : "tasks.repeatHint")}
+                </p>
+              )}
+            </>
+          )}
         </div>
 
         <label>
           <Label>{t("tasks.fTags")}</Label>
           <Input value={tags} onChange={(e) => setTags(e.target.value)} placeholder={t("tasks.fTagsPh")} />
         </label>
-        {repeat.freq !== "none" && (
-          <p className="-mt-1 flex items-center gap-1.5 text-xs text-faint">
-            <Repeat size={12} className="shrink-0 text-accent" />
-            {t("tasks.repeatHint")}
-          </p>
-        )}
 
         <div>
           <Label>{t("tasks.fSubtasks")}</Label>

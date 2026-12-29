@@ -4205,3 +4205,80 @@ test("the task board carries cards by touch, not by HTML drag and drop", () => {
   assert.doesNotMatch(onTouchStart, /addEventListener/);
   assert.match(hook, /if \(s\.active && e\.cancelable\) e\.preventDefault\(\);/);
 });
+
+test("weekly schedules use the picker's Monday–Sunday week across interval boundaries", () => {
+  const { nextOccurrence } = sourceLoader()("src/lib/recurrence.ts");
+  const rule = { freq: "weekly", interval: 2, weekdays: [0, 1] };
+  assert.equal(nextOccurrence(rule, "2026-12-28").date, "2027-01-03");
+  assert.equal(nextOccurrence(rule, "2027-01-03").date, "2027-01-11");
+  assert.equal(nextOccurrence({ ...rule, weekdays: [] }, "2027-01-03").date, "2027-01-17");
+});
+
+test("the scheduler respects the final count, explicit stop and inclusive end date", () => {
+  const { nextOccurrence, ruleForTask } = sourceLoader()("src/lib/recurrence.ts");
+  const daily = { freq: "daily", interval: 1 };
+  assert.equal(nextOccurrence({ ...daily, end: { kind: "count", count: 1 } }, "2026-12-31"), null);
+  const until = { ...daily, end: { kind: "until", date: "2027-01-01" } };
+  assert.equal(nextOccurrence(until, "2026-12-31", "23:59").date, "2027-01-01");
+  assert.equal(nextOccurrence(until, "2027-01-01"), null);
+  assert.equal(ruleForTask({ repeat: { freq: "none", interval: 1 }, recurrence: "daily" }).freq, "none");
+  assert.equal(ruleForTask({ recurrence: "daily" }).freq, "daily");
+});
+
+function taskStore() {
+  return sourceLoader({
+    zustand: { create },
+    "zustand/middleware": { persist: (initializer) => initializer },
+  })("src/lib/store.ts").useEmber;
+}
+
+for (const method of ["updateTask", "moveTask"]) {
+  test(method + ": reopening and completing a task again preserves a single edited successor", () => {
+    const useEmber = taskStore();
+    const state = () => useEmber.getState();
+    const status = (id, value) => method === "updateTask"
+      ? state().updateTask(id, { status: value }) : state().moveTask(id, value);
+    state().addTask({ title: "Series", due: "2026-12-31", repeat: {
+      freq: "daily", interval: 1, end: { kind: "count", count: 3 },
+    } });
+    const first = state().tasks[0].id;
+    status(first, "done");
+    const second = state().tasks.find((task) => task.status === "todo").id;
+    state().updateTask(second, { title: "Edited" });
+    status(first, "todo");
+    status(first, "done");
+    assert.equal(state().tasks.length, 2);
+    assert.equal(state().tasks.find((task) => task.id === second).title, "Edited");
+    status(second, "done");
+    const third = state().tasks.find((task) => task.status === "todo");
+    assert.equal(third.due, "2027-01-02");
+    status(third.id, "done");
+    assert.equal(state().tasks.length, 3);
+    assert.ok(state().tasks.every((task) => task.status === "done"));
+  });
+}
+
+test("creating a task already done records its completion and starts the next occurrence", () => {
+  const useEmber = taskStore();
+  useEmber.getState().addTask({ title: "Done", status: "done", due: "2026-12-31", recurrence: "daily" });
+  const { tasks } = useEmber.getState();
+  assert.ok(Date.parse(tasks.find((t) => t.status === "done").completedAt));
+  assert.equal(tasks.find((t) => t.status === "todo").due, "2027-01-01");
+});
+
+test("hourly schedules always advance through Berlin clock changes", () => {
+  const previousTZ = process.env.TZ;
+  process.env.TZ = "Europe/Berlin";
+  try {
+    const { nextOccurrence } = sourceLoader()("src/lib/recurrence.ts");
+    const hourly = { freq: "hourly", interval: 1 };
+    assert.equal(nextOccurrence(hourly, "2026-10-25", "02:30").time, "03:30");
+    assert.equal(nextOccurrence(hourly, "2026-03-29", "01:30").time, "03:30");
+    const midnight = nextOccurrence(hourly, "2026-12-31", "23:15");
+    assert.equal(midnight.date, "2027-01-01");
+    assert.equal(midnight.time, "00:15");
+  } finally {
+    if (previousTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTZ;
+  }
+});
